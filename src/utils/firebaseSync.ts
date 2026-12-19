@@ -1,4 +1,6 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
+import { localWrite, parseStoredList } from "./localWrites";
+import { createLocalSnapshotCache } from "./localSnapshotCache";
 import { db, auth } from "../config/firebaseConfig";
 import {
   doc,
@@ -33,6 +35,14 @@ import {
   sanitizeSetWeightInput,
 } from "../constants/limits";
 import { formatRpeValue } from "./rpe";
+import {
+  getCloudTrainingBlocksForRestore,
+  loadTrainingBlocks,
+  restoreTrainingBlocksFromBackup,
+  restoreTrainingBlocksFromCloud,
+  sanitizeTrainingBlocks,
+  syncTrainingBlocksWithCloud,
+} from "./trainingBlocks";
 
 const WorkoutSchema = z
   .object({
@@ -65,7 +75,13 @@ const WorkoutSchema = z
       .nonnegative()
       .max(LIMITS.workoutDurationHours * 60 * 60 * 1000)
       .optional(),
+    advancedFeaturesEnabled: z.boolean().optional(),
     rpeTrackingEnabled: z.boolean().optional(),
+    trainingBlockId: z.string().max(100).nullable().optional(),
+    trainingBlockCycle: z.number().int().nonnegative().nullable().optional(),
+    trainingBlockWeek: z.number().int().min(1).max(24).nullable().optional(),
+    trainingBlockDay: z.number().int().min(1).max(7).nullable().optional(),
+    trainingBlockDeload: z.boolean().nullable().optional(),
     prs: z.array(z.any()).max(100).optional(),
   })
   .strip();
@@ -83,6 +99,7 @@ export type CloudRestoreCategory =
   | "workouts"
   | "templates"
   | "folders"
+  | "trainingBlocks"
   | "personalExercises"
   | "favoriteExercises"
   | "gyms"
@@ -90,6 +107,20 @@ export type CloudRestoreCategory =
   | "settings";
 
 const getUid = () => auth.currentUser?.uid || null;
+function requireAccount(uid: string) {
+  if (getUid() !== uid) throw new Error("Account changed. Sync stopped.");
+  return uid;
+}
+
+export const changeWorkoutHistory = (uid: string, change: (history: any[]) => any[]) =>
+  localWrite("history:" + uid, async () => {
+    const key = "@workout_history_" + uid;
+    const current = parseStoredList(await AsyncStorage.getItem(key));
+    const next = change(current);
+    requireAccount(uid);
+    await AsyncStorage.setItem(key, JSON.stringify(next));
+    return next;
+  });
 const DELETABLE_CONFIG_KEYS = new Set<ConfigKey>([
   "templates",
   "personal_exercises",
@@ -682,7 +713,7 @@ export const migrateLocalWorkoutHistoryExerciseRecords = async (
 
   const historyKey = `@workout_history_${uid}`;
   const raw = await AsyncStorage.getItem(historyKey);
-  const parsed = safeJsonParse<any[]>(raw, []);
+  const parsed = parseStoredList(raw);
   const existingHistory = Array.isArray(parsed)
     ? parsed.filter((workout: any) => workout && workout.id)
     : [];
@@ -734,6 +765,7 @@ const saveLocalCloudSyncFailure = async (uid: string, error: any) => {
     workouts: current?.workouts || 0,
     templates: current?.templates || 0,
     folders: current?.folders || 0,
+    trainingBlocks: current?.trainingBlocks || 0,
     personalExercises: current?.personalExercises || 0,
     favoriteExercises: current?.favoriteExercises || 0,
     gyms: current?.gyms || 0,
@@ -1352,6 +1384,9 @@ const getWorkoutCompletenessScore = (workout: any) => {
 const chooseMostCompleteWorkout = (localWorkout: any, cloudWorkout: any) => {
   if (!localWorkout) return cloudWorkout;
   if (!cloudWorkout) return localWorkout;
+  const localRevision = Number(localWorkout.updatedAt || 0);
+  const cloudRevision = Number(cloudWorkout.updatedAt || 0);
+  if (localRevision !== cloudRevision) return localRevision > cloudRevision ? localWorkout : cloudWorkout;
 
   const localScore = getWorkoutCompletenessScore(localWorkout);
   const cloudScore = getWorkoutCompletenessScore(cloudWorkout);
@@ -1399,15 +1434,17 @@ export const mergeWorkoutHistories = (
   );
 };
 
+const cachedHistory = createLocalSnapshotCache((raw: string | null) => {
+  const parsed = safeJsonParse<any[]>(raw, []);
+  return Array.isArray(parsed) ? normalizeWorkoutHistoryExerciseRecords(parsed) : [];
+});
+
 export const getLocalWorkoutHistory = async (uidOverride?: string) => {
   const uid = uidOverride || getUid();
   if (!uid) return [];
 
   const raw = await AsyncStorage.getItem(`@workout_history_${uid}`);
-  const parsed = safeJsonParse<any[]>(raw, []);
-  return Array.isArray(parsed)
-    ? normalizeWorkoutHistoryExerciseRecords(parsed)
-    : [];
+  return cachedHistory(uid, raw);
 };
 
 const getWorkoutDeleteTombstones = async (uid: string) => {
@@ -1457,9 +1494,11 @@ export const markWorkoutDeletedLocally = async (
   const id = String(workoutId || "").trim();
   if (!uid || !id) return;
 
-  const tombstones = await getWorkoutDeleteTombstones(uid);
-  tombstones[id] = Date.now();
-  await saveWorkoutDeleteTombstones(uid, tombstones);
+  await localWrite("deletions:" + uid, async () => {
+    const tombstones = await getWorkoutDeleteTombstones(uid);
+    tombstones[id] = Date.now();
+    await saveWorkoutDeleteTombstones(uid, tombstones);
+  });
 };
 
 export const clearWorkoutDeletedLocally = async (
@@ -1470,11 +1509,12 @@ export const clearWorkoutDeletedLocally = async (
   const id = String(workoutId || "").trim();
   if (!uid || !id) return;
 
-  const tombstones = await getWorkoutDeleteTombstones(uid);
-  if (!tombstones[id]) return;
-
-  delete tombstones[id];
-  await saveWorkoutDeleteTombstones(uid, tombstones);
+  await localWrite("deletions:" + uid, async () => {
+    const tombstones = await getWorkoutDeleteTombstones(uid);
+    if (!tombstones[id]) return;
+    delete tombstones[id];
+    await saveWorkoutDeleteTombstones(uid, tombstones);
+  });
 };
 
 const deleteWorkoutDocFromCloud = async (uid: string, workoutId: string) => {
@@ -1502,14 +1542,13 @@ const retryPendingWorkoutDeletes = async (uid: string) => {
   for (const id of ids) {
     try {
       await deleteWorkoutDocFromCloud(uid, id);
-      delete tombstones[id];
+      await clearWorkoutDeletedLocally(id, uid);
       deleted += 1;
     } catch (error) {
       await saveLocalCloudSyncFailure(uid, error);
     }
   }
 
-  await saveWorkoutDeleteTombstones(uid, tombstones);
   return deleted;
 };
 
@@ -1544,8 +1583,8 @@ const sanitizeWorkoutsForCloud = (workouts: any[]) => {
   return sanitized;
 };
 
-export const pushWorkoutListToCloud = async (workouts: any[]) => {
-  const uid = getUid();
+export const pushWorkoutListToCloud = async (workouts: any[], owner?: string) => {
+  const uid = owner ? requireAccount(owner) : getUid();
   if (!uid || workouts.length === 0) return { uploaded: 0 };
 
   const sanitizedWorkouts = sanitizeWorkoutsForCloud(workouts);
@@ -1564,6 +1603,7 @@ export const pushWorkoutListToCloud = async (workouts: any[]) => {
       );
     });
 
+    requireAccount(uid);
     await batch.commit();
     uploaded += chunk.length;
   }
@@ -1576,7 +1616,7 @@ export const pushAllLocalWorkoutsToCloud = async () => {
   if (!uid) return { uploaded: 0, localCount: 0 };
 
   const localWorkouts = await getLocalWorkoutHistory(uid);
-  const result = await pushWorkoutListToCloud(localWorkouts);
+  const result = await pushWorkoutListToCloud(localWorkouts, uid);
 
   return {
     uploaded: result.uploaded,
@@ -1597,8 +1637,7 @@ export const fetchWorkoutsFromCloud = async () => {
       snapshot.docs.map((doc) => doc.data()).filter((w: any) => w && w.id),
     );
   } catch (error) {
-    console.error("Error fetching workouts from cloud:", error);
-    return [];
+    throw error;
   }
 };
 
@@ -1607,31 +1646,34 @@ export const syncWorkoutHistoryWithCloud = async () => {
   if (!uid)
     return { localCount: 0, cloudCount: 0, mergedCount: 0, uploaded: 0 };
 
-  await migrateLocalWorkoutHistoryExerciseRecords(uid);
+  await localWrite("history:" + uid, () => migrateLocalWorkoutHistoryExerciseRecords(uid));
   await retryPendingWorkoutDeletes(uid);
-  const tombstones = await getWorkoutDeleteTombstones(uid);
-  const isDeletedLocally = (workout: any) =>
-    !!tombstones[String(workout?.id || "")];
-
-  const [localWorkouts, cloudWorkouts] = await Promise.all([
-    getLocalWorkoutHistory(uid),
-    fetchWorkoutsFromCloud(),
+  const key = "@workout_history_" + uid;
+  const [raw, pendingDeletes] = await Promise.all([
+    AsyncStorage.getItem(key), getWorkoutDeleteTombstones(uid),
   ]);
-
-  const filteredLocalWorkouts = localWorkouts.filter(
-    (workout) => !isDeletedLocally(workout),
-  );
-  const filteredCloudWorkouts = cloudWorkouts.filter(
-    (workout) => !isDeletedLocally(workout),
-  );
-
-  const mergedWorkouts = mergeWorkoutHistories(
-    filteredLocalWorkouts,
-    filteredCloudWorkouts,
-  );
-
-  await saveLocalWorkoutHistory(mergedWorkouts, uid);
-  const uploadResult = await pushWorkoutListToCloud(mergedWorkouts);
+  const localWorkouts = parseStoredList(raw);
+  requireAccount(uid);
+  const cloudWorkouts = await fetchWorkoutsFromCloud();
+  const mergedWorkouts = await localWrite("history:" + uid, async () => {
+    const tombstones = await getWorkoutDeleteTombstones(uid);
+    if (JSON.stringify(pendingDeletes) !== JSON.stringify(tombstones)) {
+      throw new Error("Pending deletions changed during sync. Retry sync.");
+    }
+    const keep = (item: any) => !tombstones[String(item.id)];
+    const merged = mergeWorkoutHistories(localWorkouts.filter(keep), cloudWorkouts.filter(keep));
+    if (raw !== await AsyncStorage.getItem(key)) throw new Error("History changed during sync. Retry sync.");
+    requireAccount(uid);
+    await saveLocalWorkoutHistory(merged, uid);
+    return merged;
+  });
+  const cloudById = new Map(cloudWorkouts.map((item: any) => [String(item.id), item]));
+  const changed = mergedWorkouts.filter((item) => {
+    const remote: any = cloudById.get(String(item.id));
+    return !remote || Number(item.updatedAt || 0) > Number(remote.updatedAt || 0) ||
+      JSON.stringify(item.fullWorkoutData) !== JSON.stringify(remote.fullWorkoutData);
+  });
+  const uploadResult = await pushWorkoutListToCloud(changed, uid);
 
   return {
     localCount: localWorkouts.length,
@@ -1641,8 +1683,8 @@ export const syncWorkoutHistoryWithCloud = async () => {
   };
 };
 
-export const syncSettingsToCloud = async (settings: any) => {
-  const uid = auth.currentUser?.uid;
+export const syncSettingsToCloud = async (settings: any, owner?: string) => {
+  const uid = owner ? requireAccount(owner) : auth.currentUser?.uid;
   if (!uid) return;
 
   const normalizedSettings = { ...settings };
@@ -1671,8 +1713,8 @@ export const syncSettingsToCloud = async (settings: any) => {
   );
 };
 
-export const pushWorkoutToCloud = async (workout: any) => {
-  const uid = auth.currentUser?.uid;
+export const pushWorkoutToCloud = async (workout: any, owner?: string) => {
+  const uid = owner ? requireAccount(owner) : auth.currentUser?.uid;
   if (!uid) return { synced: false };
 
   try {
@@ -1693,8 +1735,8 @@ export const pushWorkoutToCloud = async (workout: any) => {
   }
 };
 
-export const syncConfigToCloud = async (configKey: string, data: any) => {
-  const uid = auth.currentUser?.uid;
+export const syncConfigToCloud = async (configKey: string, data: any, owner?: string) => {
+  const uid = owner ? requireAccount(owner) : auth.currentUser?.uid;
   if (!uid) return { synced: false };
 
   try {
@@ -1748,7 +1790,7 @@ export const saveTemplatesLocallyAndToCloud = async (
     `@workout_templates_${uid}`,
     JSON.stringify(cleanedTemplates),
   );
-  syncTemplatesToCloud(cleanedTemplates).catch((error) => {
+  syncConfigToCloud("templates", cleanedTemplates, uid).catch((error) => {
     console.log("Template cloud sync delayed:", error);
   });
 
@@ -1933,7 +1975,7 @@ export const syncConfigWithCloud = async (configKey: ConfigKey) => {
   const merged = sanitizeConfigDataForLimits(configKey, rawMerged);
 
   await AsyncStorage.setItem(localKey, JSON.stringify(merged));
-  const cloudWrite = await syncConfigToCloud(configKey, merged);
+  const cloudWrite = await syncConfigToCloud(configKey, merged, uid);
   if (!cloudWrite.synced) {
     throw cloudWrite.error || new Error(`Could not sync ${configKey}.`);
   }
@@ -1982,6 +2024,7 @@ const reconcileLocalTemplatesAndFolders = async (uid: string) => {
     const templateWrite = await syncConfigToCloud(
       "templates",
       reconciled.templates,
+      uid,
     );
     if (!templateWrite.synced) {
       throw templateWrite.error || new Error("Could not sync templates.");
@@ -1989,7 +2032,7 @@ const reconcileLocalTemplatesAndFolders = async (uid: string) => {
   }
 
   if (foldersChanged) {
-    const folderWrite = await syncConfigToCloud("folders", reconciled.folders);
+    const folderWrite = await syncConfigToCloud("folders", reconciled.folders, uid);
     if (!folderWrite.synced) {
       throw folderWrite.error || new Error("Could not sync folders.");
     }
@@ -2040,6 +2083,7 @@ export const syncUserProfileAndSettingsWithCloud = async () => {
     restTimerEnabledRaw,
     autoCheckEnabledRaw,
     rpeTrackingEnabledRaw,
+    advancedFeaturesEnabledRaw,
     plateCalcEnabledRaw,
     nextSessionNotesEnabledRaw,
     platesKgRaw,
@@ -2056,6 +2100,7 @@ export const syncUserProfileAndSettingsWithCloud = async () => {
     readLocalSetting(uid, "rest_timer_enabled"),
     readLocalSetting(uid, "auto_check_enabled"),
     readLocalSetting(uid, "rpe_tracking_enabled"),
+    readLocalSetting(uid, "advanced_features_enabled"),
     readLocalSetting(uid, "plate_calc_enabled"),
     readLocalSetting(uid, "next_session_notes_enabled"),
     readLocalSetting(uid, "plates_kg"),
@@ -2071,6 +2116,11 @@ export const syncUserProfileAndSettingsWithCloud = async () => {
     cloudSettings.restTimerEnabled ?? cloudSettings.timerEnabled;
 
   const mergedSettings = {
+    advancedFeaturesEnabled: String(pickLocalOrCloud(
+      advancedFeaturesEnabledRaw, cloudSettings.advancedFeaturesEnabled,
+      String(pickLocalOrCloud(rpeTrackingEnabledRaw, cloudSettings.rpeTrackingEnabled, false)) === "true" ||
+      String(pickLocalOrCloud(nextSessionNotesEnabledRaw, cloudSettings.nextSessionNotesEnabled, false)) === "true",
+    )) === "true",
     username: pickLocalOrCloud(usernameRaw, cloudSettings.username),
     metric: pickLocalOrCloud(metricRaw, cloudSettings.metric, "KG"),
     restTime: Number(pickLocalOrCloud(restTimeRaw, cloudSettings.restTime, 90)),
@@ -2141,6 +2191,11 @@ export const syncUserProfileAndSettingsWithCloud = async () => {
   if (mergedSettings.username) {
     await writeLocalSetting(uid, "user_username", mergedSettings.username);
   }
+  if (!mergedSettings.advancedFeaturesEnabled) {
+    mergedSettings.rpeTrackingEnabled = false;
+    mergedSettings.nextSessionNotesEnabled = false;
+  }
+  await writeLocalSetting(uid, "advanced_features_enabled", String(mergedSettings.advancedFeaturesEnabled));
   await writeLocalSetting(uid, "user_metric", mergedSettings.metric);
   await writeLocalSetting(uid, "rest_time", String(mergedSettings.restTime));
   await writeLocalSetting(
@@ -2199,7 +2254,7 @@ export const syncUserProfileAndSettingsWithCloud = async () => {
     mergedSettings.customAttachments,
   );
 
-  await syncSettingsToCloud(mergedSettings);
+  await syncSettingsToCloud(mergedSettings, uid);
 
   return { synced: true };
 };
@@ -2213,6 +2268,7 @@ export type CloudSyncStatus = {
   workouts: number;
   templates: number;
   folders: number;
+  trainingBlocks: number;
   personalExercises: number;
   favoriteExercises: number;
   gyms: number;
@@ -2240,7 +2296,7 @@ const saveCloudSyncStatus = async (
     `@cloud_sync_status_${uid}`,
     JSON.stringify(status),
   );
-  await syncConfigToCloud("sync_status", status);
+  await syncConfigToCloud("sync_status", status, uid);
 };
 
 const validateActiveSplitAfterFolderSync = async (uid: string) => {
@@ -2256,16 +2312,17 @@ const validateActiveSplitAfterFolderSync = async (uid: string) => {
   const activeSplitRaw = await readLocalSetting(uid, "active_split_folder");
 
   if (activeSplitRaw && folderIds.has(String(activeSplitRaw))) {
-    await syncSettingsToCloud({ activeSplitFolderId: String(activeSplitRaw) });
+    await syncSettingsToCloud({ activeSplitFolderId: String(activeSplitRaw) }, uid);
     return String(activeSplitRaw);
   }
 
   await removeLocalSetting(uid, "active_split_folder");
-  await syncSettingsToCloud({ activeSplitFolderId: null });
+  await syncSettingsToCloud({ activeSplitFolderId: null }, uid);
   return null;
 };
 
 const SETTINGS_BACKUP_KEYS = [
+  "advanced_features_enabled",
   "user_username",
   "user_metric",
   "rest_time",
@@ -2284,6 +2341,7 @@ const SETTINGS_BACKUP_KEYS = [
 ] as const;
 
 const BOOLEAN_SETTINGS_BACKUP_KEYS = [
+  "advanced_features_enabled",
   "rest_timer_enabled",
   "auto_check_enabled",
   "rpe_tracking_enabled",
@@ -2305,6 +2363,7 @@ type IronVaultBackup = {
     workouts?: any[];
     templates?: any[];
     folders?: any[];
+    trainingBlocks?: any[];
     personalExercises?: any[];
     favoriteExercises?: string[];
     gyms?: any[];
@@ -2576,6 +2635,7 @@ export const previewIronVaultBackupImport = async (backup: any) => {
     localWorkouts,
     templatesRaw,
     foldersRaw,
+    localTrainingBlocks,
     personalExercisesRaw,
     favoriteExercisesRaw,
     gymsRaw,
@@ -2584,6 +2644,7 @@ export const previewIronVaultBackupImport = async (backup: any) => {
     getLocalWorkoutHistory(uid),
     AsyncStorage.getItem(`@workout_templates_${uid}`),
     AsyncStorage.getItem(`@workout_folders_${uid}`),
+    loadTrainingBlocks(uid),
     AsyncStorage.getItem(`@user_exercises_${uid}`),
     AsyncStorage.getItem(`@favorite_exercises_${uid}`),
     AsyncStorage.getItem(`@user_gyms_${uid}`),
@@ -2593,6 +2654,7 @@ export const previewIronVaultBackupImport = async (backup: any) => {
   const backupWorkouts = sanitizeBackupWorkoutArray(data.workouts);
   const backupTemplates = sanitizeBackupObjectArray(data.templates);
   const backupFolders = sanitizeBackupObjectArray(data.folders);
+  const backupTrainingBlocks = sanitizeTrainingBlocks(data.trainingBlocks);
   const backupExercises = cleanStoredCustomExercises(
     sanitizeBackupObjectArray(data.personalExercises),
   );
@@ -2616,6 +2678,7 @@ export const previewIronVaultBackupImport = async (backup: any) => {
       workouts: backupWorkouts.length,
       templates: backupTemplates.length,
       folders: backupFolders.length,
+      trainingBlocks: backupTrainingBlocks.length,
       personalExercises: backupExercises.length,
       favoriteExercises: backupFavorites.length,
       gyms: backupGyms.length,
@@ -2631,6 +2694,10 @@ export const previewIronVaultBackupImport = async (backup: any) => {
       folders: mergeMissingObjectsOnly(
         parseBackupArray(safeJsonParse(foldersRaw, [])),
         backupFolders,
+      ).added,
+      trainingBlocks: mergeMissingObjectsOnly(
+        localTrainingBlocks,
+        backupTrainingBlocks,
       ).added,
       personalExercises: mergeMissingObjectsOnly(
         cleanStoredCustomExercises(
@@ -2669,6 +2736,7 @@ export const buildIronVaultBackup = async (): Promise<IronVaultBackup> => {
     workouts,
     templatesRaw,
     foldersRaw,
+    trainingBlocks,
     personalExercisesRaw,
     favoriteExercisesRaw,
     gymsRaw,
@@ -2677,6 +2745,7 @@ export const buildIronVaultBackup = async (): Promise<IronVaultBackup> => {
     getLocalWorkoutHistory(uid),
     AsyncStorage.getItem(`@workout_templates_${uid}`),
     AsyncStorage.getItem(`@workout_folders_${uid}`),
+    loadTrainingBlocks(uid),
     AsyncStorage.getItem(`@user_exercises_${uid}`),
     AsyncStorage.getItem(`@favorite_exercises_${uid}`),
     AsyncStorage.getItem(`@user_gyms_${uid}`),
@@ -2704,6 +2773,7 @@ export const buildIronVaultBackup = async (): Promise<IronVaultBackup> => {
       workouts,
       templates: parseBackupArray(safeJsonParse(templatesRaw, [])),
       folders: parseBackupArray(safeJsonParse(foldersRaw, [])),
+      trainingBlocks,
       personalExercises: cleanStoredCustomExercises(
         parseBackupArray(safeJsonParse(personalExercisesRaw, [])),
       ),
@@ -2731,6 +2801,7 @@ export const importIronVaultBackup = async (backup: any) => {
     localWorkouts,
     templatesRaw,
     foldersRaw,
+    localTrainingBlocks,
     personalExercisesRaw,
     favoriteExercisesRaw,
     gymsRaw,
@@ -2739,6 +2810,7 @@ export const importIronVaultBackup = async (backup: any) => {
     getLocalWorkoutHistory(uid),
     AsyncStorage.getItem(`@workout_templates_${uid}`),
     AsyncStorage.getItem(`@workout_folders_${uid}`),
+    loadTrainingBlocks(uid),
     AsyncStorage.getItem(`@user_exercises_${uid}`),
     AsyncStorage.getItem(`@favorite_exercises_${uid}`),
     AsyncStorage.getItem(`@user_gyms_${uid}`),
@@ -2761,6 +2833,7 @@ export const importIronVaultBackup = async (backup: any) => {
   const backupWorkouts = sanitizeBackupWorkoutArray(data.workouts);
   const backupTemplates = sanitizeBackupObjectArray(data.templates);
   const backupFolders = sanitizeBackupObjectArray(data.folders);
+  const backupTrainingBlocks = sanitizeTrainingBlocks(data.trainingBlocks);
   const backupPersonalExercises = cleanStoredCustomExercises(
     sanitizeBackupObjectArray(data.personalExercises),
   );
@@ -2779,6 +2852,10 @@ export const importIronVaultBackup = async (backup: any) => {
     backupTemplates,
   );
   const foldersMerge = mergeMissingObjectsOnly(localFolders, backupFolders);
+  const trainingBlocksMerge = mergeMissingObjectsOnly(
+    localTrainingBlocks,
+    backupTrainingBlocks,
+  );
   const personalExercisesMerge = mergeMissingObjectsOnly(
     localPersonalExercises,
     backupPersonalExercises,
@@ -2803,6 +2880,7 @@ export const importIronVaultBackup = async (backup: any) => {
       `@workout_folders_${uid}`,
       JSON.stringify(foldersMerge.merged),
     ),
+    restoreTrainingBlocksFromBackup(trainingBlocksMerge.merged),
     AsyncStorage.setItem(
       `@user_exercises_${uid}`,
       JSON.stringify(cleanStoredCustomExercises(personalExercisesMerge.merged)),
@@ -2855,6 +2933,7 @@ export const importIronVaultBackup = async (backup: any) => {
   ]);
 
   await validateActiveSplitAfterFolderSync(uid);
+  requireAccount(uid);
   const syncResult = await syncEverythingWithCloud();
 
   return {
@@ -2862,6 +2941,7 @@ export const importIronVaultBackup = async (backup: any) => {
       workouts: workoutsMerge.added,
       templates: templatesMerge.added,
       folders: foldersMerge.added,
+      trainingBlocks: trainingBlocksMerge.added,
       personalExercises: personalExercisesMerge.added,
       favoriteExercises: favoriteExercisesMerge.added,
       gyms: gymsMerge.added,
@@ -2872,6 +2952,7 @@ export const importIronVaultBackup = async (backup: any) => {
       workouts: workoutsMerge.merged.length,
       templates: templatesMerge.merged.length,
       folders: foldersMerge.merged.length,
+      trainingBlocks: trainingBlocksMerge.merged.length,
       personalExercises: personalExercisesMerge.merged.length,
       favoriteExercises: favoriteExercisesMerge.merged.length,
       gyms: gymsMerge.merged.length,
@@ -2983,6 +3064,9 @@ const readCloudSettingsForRestore = async () => {
   if (cloudSettings.rpeTrackingEnabled !== undefined) {
     settings.rpe_tracking_enabled = !!cloudSettings.rpeTrackingEnabled;
   }
+  if (cloudSettings.advancedFeaturesEnabled !== undefined) {
+    settings.advanced_features_enabled = !!cloudSettings.advancedFeaturesEnabled;
+  }
   if (cloudSettings.plateCalcEnabled !== undefined) {
     settings.plate_calc_enabled = !!cloudSettings.plateCalcEnabled;
   }
@@ -3039,6 +3123,9 @@ const backupSettingsToCloudSettings = (settings: Record<string, any> = {}) => {
   if (settings.rpe_tracking_enabled !== undefined) {
     cloudSettings.rpeTrackingEnabled = !!settings.rpe_tracking_enabled;
   }
+  if (settings.advanced_features_enabled !== undefined) {
+    cloudSettings.advancedFeaturesEnabled = !!settings.advanced_features_enabled;
+  }
   if (settings.plate_calc_enabled !== undefined) {
     cloudSettings.plateCalcEnabled = !!settings.plate_calc_enabled;
   }
@@ -3078,6 +3165,7 @@ const readCloudRestorePayload = async () => {
     workouts,
     templates,
     folders,
+    trainingBlocks,
     personalExercises,
     favoriteExercises,
     gyms,
@@ -3087,6 +3175,7 @@ const readCloudRestorePayload = async () => {
     fetchWorkoutsFromCloud(),
     getCloudConfigArrayForRestore("templates"),
     getCloudConfigArrayForRestore("folders"),
+    getCloudTrainingBlocksForRestore(),
     getCloudConfigArrayForRestore("personal_exercises"),
     getCloudConfigArrayForRestore("favorite_exercises"),
     getCloudConfigArrayForRestore("gyms"),
@@ -3104,6 +3193,7 @@ const readCloudRestorePayload = async () => {
     workouts: sanitizeBackupWorkoutArray(workouts),
     templates: reconciled.templates,
     folders: reconciled.folders,
+    trainingBlocks,
     personalExercises: cleanStoredCustomExercises(
       sanitizeBackupObjectArray(personalExercises, LIMITS.customExercisesPerUser),
     ),
@@ -3134,6 +3224,7 @@ export const previewCloudCategoryRestore = async () => {
       workouts: payload.workouts.length,
       templates: payload.templates.length,
       folders: payload.folders.length,
+      trainingBlocks: payload.trainingBlocks.length,
       personalExercises: payload.personalExercises.length,
       favoriteExercises: payload.favoriteExercises.length,
       gyms: payload.gyms.length,
@@ -3171,7 +3262,7 @@ const syncObjectRestoreCategory = async (
   }
   await clearConfigItemsDeletedLocally(configKey, nextItems, uid);
 
-  const write = await syncConfigToCloud(configKey, nextItems);
+  const write = await syncConfigToCloud(configKey, nextItems, uid);
   if (!write.synced) {
     throw write.error || new Error(`Could not restore ${configKey}.`);
   }
@@ -3189,7 +3280,7 @@ const syncStringRestoreCategory = async (
   }
   await clearConfigValuesDeletedLocally(configKey, nextItems, uid);
 
-  const write = await syncConfigToCloud(configKey, nextItems);
+  const write = await syncConfigToCloud(configKey, nextItems, uid);
   if (!write.synced) {
     throw write.error || new Error(`Could not restore ${configKey}.`);
   }
@@ -3237,7 +3328,7 @@ const syncGymRestoreCategory = async (
     ),
   );
 
-  const write = await syncConfigToCloud("gyms", nextGyms);
+  const write = await syncConfigToCloud("gyms", nextGyms, uid);
   if (!write.synced) {
     throw write.error || new Error("Could not restore gyms.");
   }
@@ -3257,6 +3348,7 @@ export const restoreCloudCategories = async (
   }
 
   await saveLocalPreRestoreBackup(uid);
+  requireAccount(uid);
 
   const [
     cloud,
@@ -3278,16 +3370,25 @@ export const restoreCloudCategories = async (
     getLocalConfigArray(uid, "global_variants"),
   ]);
 
+  requireAccount(uid);
   const results: Record<CloudRestoreCategory, number> = {
     workouts: 0,
     templates: 0,
     folders: 0,
+    trainingBlocks: 0,
     personalExercises: 0,
     favoriteExercises: 0,
     gyms: 0,
     machineBrands: 0,
     settings: 0,
   };
+
+  if (selected.has("trainingBlocks")) {
+    const restoredTrainingBlocks = await restoreTrainingBlocksFromCloud(
+      cloud.trainingBlocks,
+    );
+    results.trainingBlocks = restoredTrainingBlocks.length;
+  }
 
   if (selected.has("workouts")) {
     const restoredWorkouts = cloud.workouts;
@@ -3307,7 +3408,7 @@ export const restoreCloudCategories = async (
 
     await saveLocalWorkoutHistory(restoredWorkouts, uid);
     await retryPendingWorkoutDeletes(uid);
-    await pushWorkoutListToCloud(restoredWorkouts);
+    await pushWorkoutListToCloud(restoredWorkouts, uid);
     results.workouts = restoredWorkouts.length;
   }
 
@@ -3350,7 +3451,7 @@ export const restoreCloudCategories = async (
       );
       results.templates = reconciled.templates.length;
     } else if (templatesChanged) {
-      const write = await syncConfigToCloud("templates", reconciled.templates);
+      const write = await syncConfigToCloud("templates", reconciled.templates, uid);
       if (!write.synced) {
         throw write.error || new Error("Could not sync cleaned templates.");
       }
@@ -3364,7 +3465,7 @@ export const restoreCloudCategories = async (
       );
       results.folders = reconciled.folders.length;
     } else if (foldersChanged) {
-      const write = await syncConfigToCloud("folders", reconciled.folders);
+      const write = await syncConfigToCloud("folders", reconciled.folders, uid);
       if (!write.synced) {
         throw write.error || new Error("Could not sync cleaned folders.");
       }
@@ -3433,7 +3534,7 @@ export const restoreCloudCategories = async (
     }
     const cloudSettings = backupSettingsToCloudSettings(cloud.settings);
     if (Object.keys(cloudSettings).length > 0) {
-      await syncSettingsToCloud(cloudSettings);
+      await syncSettingsToCloud(cloudSettings, uid);
     }
     results.settings = Object.keys(cloud.settings).length;
   }
@@ -3463,9 +3564,10 @@ export const syncEverythingWithCloud = async () => {
   }
 
   try {
-    const [settings, workouts, ...configs] = await Promise.all([
+    const [settings, workouts, trainingBlocks, ...configs] = await Promise.all([
       syncUserProfileAndSettingsWithCloud(),
       syncWorkoutHistoryWithCloud(),
+      syncTrainingBlocksWithCloud(),
       syncConfigWithCloud("templates"),
       syncConfigWithCloud("folders"),
       syncConfigWithCloud("personal_exercises"),
@@ -3491,6 +3593,7 @@ export const syncEverythingWithCloud = async () => {
       workouts: workouts.mergedCount,
       templates: templatesCount,
       folders: foldersCount,
+      trainingBlocks: trainingBlocks.count || 0,
       personalExercises: getConfigCount("personal_exercises"),
       favoriteExercises: getConfigCount("favorite_exercises"),
       gyms: getConfigCount("gyms"),
@@ -3503,6 +3606,7 @@ export const syncEverythingWithCloud = async () => {
 
     return {
       workouts,
+      trainingBlocks,
       configs: configs.map((config: any) => {
         if (config.key === "templates") {
           return { ...config, mergedCount: templatesCount };

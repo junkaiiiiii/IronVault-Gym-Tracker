@@ -7,8 +7,8 @@ export const genId = (prefix = "") =>
 export const calculate1RM = (w: string, r: string) => {
   const weight = parseFloat(w);
   const reps = parseInt(r);
-  if (!weight || !reps || reps > 36) return 0;
-  return Math.round(weight * (36 / (37 - reps)));
+  if (!(weight > 0 && reps > 0) || reps > 36) return 0;
+  return reps === 1 ? weight : Number((weight * (1 + reps / 30)).toFixed(1));
 };
 
 export const normalizeExerciseMuscleGroup = (value: any): string => {

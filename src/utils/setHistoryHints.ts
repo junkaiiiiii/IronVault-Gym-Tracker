@@ -10,6 +10,7 @@ export type HistoricalSetHint = {
   reps: string;
   repsL: string;
   repsR: string;
+  source?: { workoutId: string; exerciseIndex: number; setIndex: number; original: string };
 };
 
 export type HistoricalSetPositionHints = {
@@ -54,6 +55,12 @@ const getExerciseAttachmentKey = (exercise: any) =>
 const getExerciseStableId = (exercise: any) =>
   normalizeText(exercise?.originalExerciseId || exercise?.exerciseId);
 
+const isCustomExerciseIdentity = (exercise: any, stableId: string) =>
+  exercise?.is_custom === true ||
+  exercise?.createdByUser === true ||
+  stableId.startsWith("custom_") ||
+  stableId.startsWith("iv_custom_");
+
 export const getHistoricalSetHintIdentityKey = (exercise: any) => {
   const brandApplicable = isMachineBrandApplicable(exercise);
   return [
@@ -67,7 +74,10 @@ export const getHistoricalSetHintIdentityKey = (exercise: any) => {
   ].join("::");
 };
 
-const exercisesMatch = (target: any, historical: any) => {
+const exercisesMatch = (
+  target: any,
+  historical: any,
+) => {
   if (
     normalizeText(cleanExerciseNameForAttachments(target)) !==
     normalizeText(cleanExerciseNameForAttachments(historical))
@@ -79,7 +89,9 @@ const exercisesMatch = (target: any, historical: any) => {
   if (
     targetStableId &&
     historicalStableId &&
-    targetStableId !== historicalStableId
+    targetStableId !== historicalStableId &&
+    isCustomExerciseIdentity(target, targetStableId) &&
+    isCustomExerciseIdentity(historical, historicalStableId)
   ) {
     return false;
   }
@@ -91,11 +103,12 @@ const exercisesMatch = (target: any, historical: any) => {
   ) {
     return false;
   }
-  if (
-    isMachineBrandApplicable(target) &&
-    getExerciseBrandKey(target) !== getExerciseBrandKey(historical)
-  ) {
-    return false;
+  if (isMachineBrandApplicable(target)) {
+    const targetBrand = getExerciseBrandKey(target);
+    const historicalBrand = getExerciseBrandKey(historical);
+    if (targetBrand !== historicalBrand) {
+      return false;
+    }
   }
   return true;
 };
@@ -194,28 +207,44 @@ const isBetterCandidate = (
   return candidate.timestamp > current.timestamp;
 };
 
+const isNewerCandidate = (
+  candidate: HistoricalSetCandidate,
+  current?: HistoricalSetCandidate,
+) => !current || candidate.timestamp > current.timestamp;
+
 export const buildBestHistoricalSetPositionHints = (
   targetExercise: any,
   workoutHistory: any[],
   displayUsesKg: boolean,
+  gymId?: string | null,
+  includeSource = false,
 ): HistoricalSetPositionHints => {
   const candidates: {
     warmup: Array<HistoricalSetCandidate | undefined>;
     working: Array<HistoricalSetCandidate | undefined>;
   } = { warmup: [], working: [] };
 
+  const selectedGymId = String(gymId || "").trim();
+
   (workoutHistory || []).forEach((workout) => {
-    (workout?.fullWorkoutData || []).forEach((historicalExercise: any) => {
-      if (!exercisesMatch(targetExercise, historicalExercise)) return;
+    if (
+      selectedGymId &&
+      String(workout?.gymId || "").trim() !== selectedGymId
+    ) {
+      return;
+    }
+
+    (workout?.fullWorkoutData || []).forEach((historicalExercise: any, exerciseIndex: number) => {
+      if (!exercisesMatch(targetExercise, historicalExercise)) {
+        return;
+      }
 
       let warmupPosition = 0;
       let workingPosition = 0;
 
-      (historicalExercise?.sets || []).forEach((set: any) => {
+      (historicalExercise?.sets || []).forEach((set: any, setIndex: number) => {
         const bucket = set?.isWarmup ? "warmup" : "working";
-        const position = set?.isWarmup
-          ? warmupPosition++
-          : workingPosition++;
+        const position = set?.isWarmup ? warmupPosition++ : workingPosition++;
         const candidate = makeCandidate(
           targetExercise,
           historicalExercise,
@@ -224,8 +253,13 @@ export const buildBestHistoricalSetPositionHints = (
           displayUsesKg,
         );
         if (!candidate) return;
+        if (includeSource) candidate.hint.source = { workoutId: workout.id, exerciseIndex, setIndex, original: JSON.stringify(set) };
 
-        if (isBetterCandidate(candidate, candidates[bucket][position])) {
+        const shouldReplace = set?.isWarmup
+          ? isNewerCandidate(candidate, candidates.warmup[position])
+          : isBetterCandidate(candidate, candidates.working[position]);
+
+        if (shouldReplace) {
           candidates[bucket][position] = candidate;
         }
       });

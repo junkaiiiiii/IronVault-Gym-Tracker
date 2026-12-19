@@ -43,6 +43,7 @@ const firebaseFirestoreMock = {
 };
 
 const originalLoad = Module._load;
+const testAuth = { currentUser: null };
 Module._load = function loadWithMocks(request, parent, isMain) {
   if (request === "@react-native-async-storage/async-storage") {
     return { __esModule: true, default: asyncStorageMock };
@@ -56,7 +57,7 @@ Module._load = function loadWithMocks(request, parent, isMain) {
   }
   if (request === "firebase/firestore") return firebaseFirestoreMock;
   if (request === "../config/firebaseConfig" || request.endsWith("/config/firebaseConfig")) {
-    return { auth: { currentUser: null }, db: {} };
+    return { auth: testAuth, db: {} };
   }
   return originalLoad.call(this, request, parent, isMain);
 };
@@ -79,6 +80,357 @@ const fromRoot = (relativePath) => path.join(projectRoot, relativePath);
 
 const tests = [];
 const test = (name, fn) => tests.push({ name, fn });
+
+test("1.0.6 retries finish once, queues overlapping edits and refuses corrupt history", async () => {
+  const { commitWorkout } = require(fromRoot("src/utils/localWrites.ts"));
+  const { changeWorkoutHistory } = require(fromRoot("src/utils/firebaseSync.ts"));
+  const key = "@workout_history_synthetic";
+  testAuth.currentUser = { uid: "synthetic" };
+  try {
+    const finish = id => changeWorkoutHistory("synthetic", rows => commitWorkout(rows, { id, startedAt: 123 }, false));
+    await Promise.all([finish("1"), finish("2"), finish("1")]);
+    assert.deepEqual(JSON.parse(asyncStorageMemory.get(key)).map(item => item.id), ["1", "2"]);
+    asyncStorageMemory.set(key, "{broken");
+    await assert.rejects(finish("3"));
+    assert.equal(asyncStorageMemory.get(key), "{broken");
+  } finally { testAuth.currentUser = null; asyncStorageMemory.delete(key); }
+});
+
+test("1.0.6 account switching and mid-sync deletion reject stale cloud results", async () => {
+  const sync = require(fromRoot("src/utils/firebaseSync.ts"));
+  const key = "@workout_history_synthetic";
+  const originalGet = firebaseFirestoreMock.getDocs;
+  const originalBatch = firebaseFirestoreMock.writeBatch;
+  let writes = 0;
+  firebaseFirestoreMock.writeBatch = () => { writes++; return originalBatch(); };
+  try {
+    for (const switching of [true, false]) {
+      testAuth.currentUser = { uid: "synthetic" };
+      const row = { id: "123", workoutName: "Test", fullWorkoutData: [], volume: 0, date: "Today" };
+      asyncStorageMemory.set(key, JSON.stringify([row]));
+      firebaseFirestoreMock.getDocs = async () => {
+        if (switching) testAuth.currentUser = { uid: "different" };
+        else asyncStorageMemory.set(key, "[]");
+        return { docs: [{ data: () => row }] };
+      };
+      await assert.rejects(sync.syncWorkoutHistoryWithCloud(), /changed/);
+      assert.equal(writes, 0);
+      if (!switching) assert.equal(asyncStorageMemory.get(key), "[]");
+    }
+    firebaseFirestoreMock.getDocs = async () => { throw new Error("offline"); };
+    await assert.rejects(sync.fetchWorkoutsFromCloud(), /offline/);
+  } finally {
+    firebaseFirestoreMock.getDocs = originalGet;
+    firebaseFirestoreMock.writeBatch = originalBatch;
+    testAuth.currentUser = null;
+    for (const name of asyncStorageMemory.keys()) if (name.includes("synthetic")) asyncStorageMemory.delete(name);
+  }
+});
+
+test("1.0.6 a training block edit during cloud fetch survives sync", async () => {
+  const blocks = require(fromRoot("src/utils/trainingBlocks.ts"));
+  const originalGet = firebaseFirestoreMock.getDocs;
+  testAuth.currentUser = { uid: "synthetic" };
+  try {
+    await blocks.saveTrainingBlocksLocally([], "synthetic");
+    const key = [...asyncStorageMemory.keys()].find(name => name.includes("synthetic") && asyncStorageMemory.get(name) === "[]");
+    assert.ok(key);
+    const edited = JSON.stringify([{ id: "new", name: "Week 4 D2" }]);
+    firebaseFirestoreMock.getDocs = async () => {
+      asyncStorageMemory.set(key, edited);
+      return { docs: [] };
+    };
+    await assert.rejects(blocks.syncTrainingBlocksWithCloud(), /changed/);
+    assert.equal(asyncStorageMemory.get(key), edited);
+  } finally {
+    firebaseFirestoreMock.getDocs = originalGet;
+    testAuth.currentUser = null;
+    for (const name of asyncStorageMemory.keys()) if (name.includes("synthetic")) asyncStorageMemory.delete(name);
+  }
+});
+
+test("1.0.6 PRs compare units, isolate machines, and invalidate stale milestones", () => {
+  const { detectWorkoutPRs, createHistoricalWorkoutPRLookup, calculateEstimated1RM } = require(fromRoot("src/utils/performance.ts"));
+  const { calculate1RM } = require(fromRoot("src/utils/helpers.ts"));
+  const lift = (weight, equipment = "Barbell", equipmentTag = "") => ({
+    name: "Press", equipment, equipmentTag, sets: [{ completed: true, weight, reps: 5 }],
+  });
+  const old = { id: "100", gymId: "A", isKg: false, fullWorkoutData: [lift(200)] };
+  assert.ok(detectWorkoutPRs([lift(100)], [old], { isKg: true, gymId: "B" }).some(pr => pr.type === "BEST_WEIGHT"));
+  assert.equal(detectWorkoutPRs([lift(80)], [old], { isKg: true }).length, 0);
+  const machine = { ...old, fullWorkoutData: [lift(200, "Machine", "Brand")] };
+  assert.equal(detectWorkoutPRs([lift(120, "Machine", "Brand")], [machine], { gymId: "B" }).length, 0);
+  assert.equal(detectWorkoutPRs([lift(120, "Machine", "Other")], [machine], { gymId: "A" }).length, 0);
+  const later = { ...old, id: "200", prs: [{ type: "BEST_WEIGHT" }], fullWorkoutData: [lift(180)] };
+  assert.deepEqual(createHistoricalWorkoutPRLookup([old, later])(later), []);
+  assert.equal(calculateEstimated1RM(100, 1), 100);
+  assert.equal(calculateEstimated1RM(100, 5), calculate1RM("100", "5"));
+});
+
+test("block exercise changes preserve future plans and isolate replacements", () => {
+  const { applyBlockExerciseChanges, hasBlockExerciseChanges, sameBlockExercise } = require(fromRoot("src/utils/blockExerciseChanges.ts"));
+  const ex = (id, name, weight) => ({ id, name, sets: [{ isWarmup: false, plannedWeight: weight }, { isWarmup: false, plannedWeight: weight }] });
+  const before = [ex("a", "Bench", "60"), ex("b", "Row", "50"), ex("c", "Curl", "20")];
+  const after = [before[0], ex("b", "Pulldown", "80"), ex("d", "Fly", "30")];
+  const future = [ex("a", "Bench", "75"), before[1], before[2], ex("extra", "Leg Press", "100")];
+  const original = JSON.stringify(future);
+  const result = applyBlockExerciseChanges(before, after, future, true);
+  assert.equal(result[0].sets[0].plannedWeight, "75");
+  assert.equal(result[0].sets.length, 2);
+  assert.equal(result[1].name, "Pulldown");
+  assert.equal(result[1].sets.length, 1);
+  assert.equal(result[1].sets[0].plannedWeight, undefined);
+  assert.ok(!result.some(item => item.id === "c"));
+  assert.ok(result.some(item => item.id === "extra"));
+  assert.equal(result.find(item => item.id === "d").sets[0].plannedWeight, undefined);
+  assert.equal(JSON.stringify(future), original);
+  assert.equal(hasBlockExerciseChanges(before, after), true);
+  assert.equal(hasBlockExerciseChanges(before, [ex("a", "Bench", "90"), before[1], before[2]]), false);
+  assert.equal(sameBlockExercise(before[1], after[1]), false);
+  const customFuture = [ex("b", "Custom Row", "90")];
+  assert.equal(applyBlockExerciseChanges(before, after, customFuture)[0].name, "Custom Row");
+});
+
+test("personal best history finds old sources, respects units, and excludes warmups", () => {
+  const { annotateHistoryPersonalBests } = require(fromRoot("src/utils/historyPersonalBests.ts"));
+  const session = (id, weight, reps, extra = {}) => ({ id, isKg: true, sets: [{ completed: true, weight: String(weight), reps: String(reps) }], ...extra });
+  const input = [session("recent", 50, 3), session("old", 75, 4), session("lb", 100, 3, { isKg: false }), session("warmup", 200, 1, { sets: [{ weight: "200", reps: "1", completed: true, isWarmup: true }] })];
+  const original = JSON.stringify(input);
+  const result = annotateHistoryPersonalBests(input);
+  assert.deepEqual(result[0].sets[0].recordLabels, []);
+  assert.ok(result[1].sets[0].recordLabels.includes("Heaviest set"));
+  assert.ok(result[1].sets[0].recordLabels.includes("3+ reps"));
+  assert.ok(result[1].sets[0].recordLabels.includes("Estimated 1RM"));
+  assert.deepEqual(result[2].sets[0].recordLabels, []);
+  assert.deepEqual(result[3].sets[0].recordLabels, []);
+  assert.equal(JSON.stringify(input), original);
+  input[1].sets[0].weight = "40";
+  assert.ok(annotateHistoryPersonalBests(input)[0].sets[0].recordLabels.includes("Heaviest set"));
+  assert.ok(annotateHistoryPersonalBests([input[2]])[0].sets[0].recordLabels.includes("Heaviest set"));
+  assert.deepEqual(annotateHistoryPersonalBests([]), []);
+});
+
+test("rep records count at least the target reps and consolidate improved thresholds", () => {
+  const { buildRepThresholdRecords, detectWorkoutPRs } = require(fromRoot("src/utils/performance.ts"));
+  const sets = [{ weight: 70, reps: 3 }, { weight: 75, reps: 4 }];
+  const records = buildRepThresholdRecords(sets, set => set.reps, set => set.weight);
+  assert.equal(records.find(record => record.target === 3).item, sets[1]);
+  assert.equal(records.some(record => record.target === 5), false);
+  const exercise = (weight, reps) => ({ name: "Bench Press", sets: [{ weight: String(weight), reps: String(reps), completed: true }] });
+  const previous = [{ id: "1", fullWorkoutData: [exercise(70, 3)] }];
+  const improved = detectWorkoutPRs([exercise(75, 4)], previous).filter(pr => pr.type === "REP_MAX");
+  assert.equal(improved.length, 1);
+  assert.equal(improved[0].label, "Best for 3+ reps");
+  assert.equal(improved[0].reps, 4);
+  const next = [...previous, { id: "2", fullWorkoutData: [exercise(75, 4)] }];
+  assert.equal(detectWorkoutPRs([exercise(75, 3)], next).filter(pr => pr.type === "REP_MAX").length, 0);
+  const multiple = detectWorkoutPRs([exercise(80, 12)], next).filter(pr => pr.type === "REP_MAX");
+  assert.equal(multiple.length, 1);
+  assert.equal(multiple[0].label, "Best for 3+, 5+, 8+, 10+, 12+ reps");
+});
+
+test("history correction targets the original set and preserves session metadata", () => {
+  const { correctHistorySet } = require(fromRoot("src/utils/historySetCorrection.ts"));
+  const { buildBestHistoricalSetPositionHints } = require(fromRoot("src/utils/setHistoryHints.ts"));
+  const { mergeWorkoutHistories } = require(fromRoot("src/utils/firebaseSync.ts"));
+  const set = { id: "right", weight: "20", repsL: "5", repsR: "2", completed: true, rpe: "8" };
+  const exercise = { name: "Single Arm Curl", is_unilateral: true, sets: [{ ...set, id: "warmup", isWarmup: true, weight: "10" }, set] };
+  const workout = { id: "100", date: "Today", isKg: false, gymId: "gym", workoutName: "Renamed block workout", trainingBlockId: "block", trainingBlockWeek: 2, trainingBlockDay: 4, fullWorkoutData: [exercise] };
+  const before = JSON.stringify(workout);
+  const hint = buildBestHistoricalSetPositionHints(exercise, [workout], false, "gym", true).working[0];
+  assert.equal(hint.source.setIndex, 1);
+  const result = correctHistorySet([workout], hint.source, { ...set, repsR: "5" });
+  assert.equal(JSON.stringify(workout), before);
+  assert.equal(result.updated.fullWorkoutData[0].sets[0].repsR, "2");
+  assert.equal(result.updated.fullWorkoutData[0].sets[1].repsR, "5");
+  assert.equal(result.updated.fullWorkoutData[0].sets[1].rpe, "8");
+  assert.equal(result.updated.volume, 200);
+  assert.equal(result.updated.trainingBlockDay, 4);
+  assert.equal(result.updated.isKg, false);
+  assert.equal(mergeWorkoutHistories([result.updated], [workout])[0].volume, 200);
+  assert.throws(() => correctHistorySet(result.history, hint.source, set), /changed/);
+  assert.throws(() => correctHistorySet([workout], hint.source, { ...set, repsR: "0" }), /valid/);
+  assert.throws(() => correctHistorySet([workout], hint.source, { ...set, weight: "1501" }), /valid/);
+  assert.throws(() => correctHistorySet([workout], hint.source, { ...set, repsL: "2.5" }), /valid/);
+  assert.throws(() => correctHistorySet([], hint.source, set), /changed/);
+  assert.equal(correctHistorySet([workout], hint.source, { ...set, rpe: null }).updated.fullWorkoutData[0].sets[1].rpe, "");
+  assert.throws(() => correctHistorySet([workout], hint.source, { ...set, rpe: "8.2" }), /RPE/);
+});
+
+test("lazy history PR lookup matches existing calculations and caches per snapshot", () => {
+  const { createHistoricalWorkoutPRLookup, buildHistoricalWorkoutPRMap } = require(fromRoot("src/utils/performance.ts"));
+  const workouts = [1, 2, 3].map((id) => ({ id: String(id), fullWorkoutData: [{ name: "Bench Press", sets: [{ weight: String(50 + id * 5), reps: "5", completed: true }] }] }));
+  const lookup = createHistoricalWorkoutPRLookup(workouts);
+  const expected = buildHistoricalWorkoutPRMap(workouts);
+  const withoutGeneratedIds = (records) => records.map(({ id, ...record }) => record);
+  workouts.forEach((workout) => assert.deepEqual(withoutGeneratedIds(lookup(workout)), withoutGeneratedIds(expected[workout.id])));
+  assert.equal(lookup(workouts[2]), lookup(workouts[2]));
+});
+
+test("native date defaults respect local calendar boundaries and do not alter inputs", () => {
+  const { localDayDate, pickerInitialDate } = require(fromRoot("src/utils/dateSelection.ts"));
+  const date = new Date(2028, 1, 28, 23, 55);
+  const nextDay = localDayDate(date.getTime(), 1);
+  assert.equal(nextDay.getFullYear(), 2028);
+  assert.equal(nextDay.getMonth(), 1);
+  assert.equal(nextDay.getDate(), 29);
+  assert.equal(nextDay.getHours(), 0);
+  assert.equal(date.getDate(), 28);
+  assert.equal(pickerInitialDate(date, "date", nextDay).getTime(), nextDay.getTime());
+  assert.equal(pickerInitialDate(new Date(2028, 2, 5), "date", undefined, nextDay).getTime(), nextDay.getTime());
+  assert.equal(pickerInitialDate(date, "time", nextDay).getHours(), 23);
+  const dstNext = localDayDate(new Date(2026, 2, 8, 12).getTime(), 1);
+  assert.equal(dstNext.getDate(), 9);
+  assert.equal(dstNext.getHours(), 0);
+});
+
+test("block backdating bounds use complete Monday weeks", () => {
+  const { earliestBlockStartDate } = require(fromRoot("src/utils/dateSelection.ts"));
+  const now = new Date(2026, 9, 1, 12).getTime();
+  assert.equal(earliestBlockStartDate(4, now).getTime(), new Date(2026, 8, 7).getTime());
+  assert.equal(earliestBlockStartDate(8, now).getTime(), new Date(2026, 7, 10).getTime());
+  assert.equal(earliestBlockStartDate(4, new Date(2026, 9, 4).getTime()).getTime(), new Date(2026, 8, 7).getTime());
+  assert.equal(earliestBlockStartDate(4, new Date(2026, 9, 5).getTime()).getTime(), new Date(2026, 8, 14).getTime());
+});
+
+test("elapsed rest days dim without marking unfinished workouts complete", () => {
+  const { createTrainingBlock, blockDayIsGrey, addLocalDays, startOfLocalDay } = require(fromRoot("src/utils/trainingBlocks.ts"));
+  const start = startOfLocalDay();
+  const block = createTrainingBlock({ name: "Rest", startDate: start, weekCount: 4, sourceDays: [], templates: [], unit: "KG", deloadWeeks: [], repeat: true });
+  assert.equal(blockDayIsGrey(block, 0, 1, 1, [], addLocalDays(start, 1)), true);
+  assert.equal(blockDayIsGrey(block, 0, 1, 2, [], addLocalDays(start, 1)), false);
+  assert.equal(blockDayIsGrey(block, 1, 1, 1, [], addLocalDays(start, 28)), false);
+  block.weeks[0].days[0].type = "template";
+  assert.equal(blockDayIsGrey(block, 0, 1, 1, [], addLocalDays(start, 2)), false);
+});
+
+test("local snapshot cache reuses normalization without stale or shared mutable data", () => {
+  const { createLocalSnapshotCache } = require(fromRoot("src/utils/localSnapshotCache.ts"));
+  let calls = 0;
+  const read = createLocalSnapshotCache(raw => { calls++; return JSON.parse(raw || "[]"); });
+  const raw = '[{"id":"one","sets":[{"weight":60}]}]';
+  const first = read("user-a", raw);
+  first[0].sets[0].weight = 99;
+  assert.equal(read("user-a", raw)[0].sets[0].weight, 60);
+  assert.equal(calls, 1);
+  assert.deepEqual(read("user-a", "[]"), []);
+  assert.equal(calls, 2);
+  assert.equal(read("user-b", raw)[0].id, "one");
+  assert.equal(calls, 3);
+  assert.deepEqual(read("user-b", null), []);
+  assert.equal(calls, 4);
+});
+
+test("block completion uses session identity, and skip/move undo restores plans", () => {
+  const { createTrainingBlock, blockDayIsGrey, getTrainingBlockOccurrence, getTrainingBlockWorkoutContext,
+    skipTrainingBlockOccurrence, rescheduleOccurrenceToRestDay, undoBlockScheduleChange, addLocalDays, startOfLocalDay } = require(fromRoot("src/utils/trainingBlocks.ts"));
+  const start = startOfLocalDay();
+  const block = createTrainingBlock({ name: "Completion", startDate: start, weekCount: 4, sourceDays: [{ dayNumber: 4, type: "template", templateId: "t" }],
+    templates: [{ id: "t", name: "Upper", exercises: [{ id: "e", name: "Bench", sets: [{ plannedWeight: "60", isWarmup: false }] }] }], unit: "KG", deloadWeeks: [], repeat: true });
+  block.participationStartDate = addLocalDays(start, 7);
+  assert.equal(blockDayIsGrey(block, 0, 1, 4, []), true);
+  assert.equal(blockDayIsGrey(block, 0, 2, 4, []), false);
+  const history = [{ trainingBlockId: block.id, trainingBlockCycle: 0, trainingBlockWeek: 2, trainingBlockDay: 4 }];
+  assert.equal(blockDayIsGrey(block, 0, 2, 4, history), true);
+  assert.equal(blockDayIsGrey(block, 0, 2, 7, history), false);
+  assert.equal(blockDayIsGrey(block, 1, 2, 4, history), false);
+  assert.equal(blockDayIsGrey(block, 0, 2, 4, []), false);
+  const source = addLocalDays(start, 10), target = addLocalDays(start, 13);
+  const moved = rescheduleOccurrenceToRestDay(block, source, target);
+  const identity = getTrainingBlockWorkoutContext(getTrainingBlockOccurrence(moved, target));
+  assert.equal(identity.weekNumber, 2);
+  assert.equal(identity.dayNumber, 4);
+  assert.ok(identity.displayName.startsWith("W2D4"));
+  const undone = undoBlockScheduleChange(moved, source);
+  assert.equal(getTrainingBlockOccurrence(undone, source).day.type, "template");
+  assert.equal(getTrainingBlockOccurrence(undone, target).day.type, "rest");
+  assert.deepEqual(undone.weeks, block.weeks);
+  const skipped = skipTrainingBlockOccurrence(block, source);
+  assert.equal(getTrainingBlockOccurrence(skipped, source).day.type, "rest");
+  assert.equal(getTrainingBlockOccurrence(undoBlockScheduleChange(skipped, source), source).day.type, "template");
+});
+
+test("past block day shading follows calendar position and resets each cycle", () => {
+  const { createTrainingBlock, isTrainingBlockDayPast, addLocalDays, startOfLocalDay } = require(fromRoot("src/utils/trainingBlocks.ts"));
+  const start = startOfLocalDay();
+  const block = createTrainingBlock({ name: "Shading", startDate: start, weekCount: 4, sourceDays: [], templates: [], unit: "KG", deloadWeeks: [], repeat: true });
+  const now = addLocalDays(start, 9);
+  assert.equal(isTrainingBlockDayPast(block, 1, 7, now), true);
+  assert.equal(isTrainingBlockDayPast(block, 2, 2, now), true);
+  assert.equal(isTrainingBlockDayPast(block, 2, 3, now), false);
+  assert.equal(isTrainingBlockDayPast(block, 3, 1, now), false);
+  assert.equal(isTrainingBlockDayPast(block, 1, 1, addLocalDays(start, 28)), false);
+  assert.equal(isTrainingBlockDayPast(block, 4, 7, addLocalDays(start, 28)), false);
+  assert.equal(isTrainingBlockDayPast(block, 1, 1, addLocalDays(start, -1)), false);
+  const paused = { ...block, status: "paused", pauseState: { weekNumber: 2, dayNumber: 3 } };
+  assert.equal(isTrainingBlockDayPast(paused, 2, 2, addLocalDays(start, 40)), true);
+  assert.equal(isTrainingBlockDayPast(paused, 2, 3, addLocalDays(start, 40)), false);
+});
+
+test("planned weight indicators count only explicit working-set plans", () => {
+  const { countPlannedWeights } = require(fromRoot("src/utils/trainingBlocks.ts"));
+  const day = { type: "template", template: { exercises: [{ sets: [
+    { plannedWeight: "60" }, { plannedWeight: "0" }, { weight: "80" },
+    { plannedWeight: "" }, { plannedWeight: " " }, { plannedReps: "8" },
+    { targetRpe: "8" }, { plannedWeight: "50", isWarmup: true },
+  ] }] } };
+  assert.equal(countPlannedWeights(day), 2);
+  assert.equal(countPlannedWeights({ ...day, type: "rest" }), 0);
+  assert.equal(countPlannedWeights({ type: "template", template: null }), 0);
+  day.template.exercises[0].sets = [];
+  assert.equal(countPlannedWeights(day), 0);
+});
+
+test("backdated blocks acknowledge pre-creation days and only one block stays active", async () => {
+  const { createTrainingBlock, addLocalDays, startOfLocalDay, prepareTrainingBlocksForToday } = require(fromRoot("src/utils/trainingBlocks.ts"));
+  const today = startOfLocalDay();
+  const block = createTrainingBlock({ name: "Current", startDate: addLocalDays(today, -7), weekCount: 4, sourceDays: [], templates: [], unit: "KG", deloadWeeks: [], repeat: true });
+  assert.equal(block.acknowledgedThrough, addLocalDays(today, -1));
+  const old = { ...block, id: "old", startDate: addLocalDays(today, -14), status: "active" };
+  const paused = { ...old, id: "paused", status: "paused" };
+  const future = { ...block, id: "future", startDate: addLocalDays(today, 7), status: "scheduled" };
+  const result = await prepareTrainingBlocksForToday([old, block, paused, future], today);
+  assert.equal(result.find(item => item.id === block.id).status, "active");
+  assert.equal(result.find(item => item.id === "old").status, "disabled");
+  assert.equal(result.find(item => item.id === "paused").status, "disabled");
+  assert.equal(result.find(item => item.id === "future").status, "scheduled");
+});
+
+test("future block resumption preserves current block until the handover", async () => {
+  const { createTrainingBlock, resumeTrainingBlock, prepareTrainingBlocksForToday, addLocalDays, startOfLocalDay } = require(fromRoot("src/utils/trainingBlocks.ts"));
+  const today = startOfLocalDay();
+  const current = createTrainingBlock({ name: "Current", startDate: today, weekCount: 4, sourceDays: [], templates: [], unit: "KG", deloadWeeks: [], repeat: true });
+  const date = addLocalDays(today, 7);
+  const future = resumeTrainingBlock({ ...current, id: "future", status: "disabled" }, 3, 1, date);
+  const before = await prepareTrainingBlocksForToday([current, future], today);
+  assert.equal(before.find(block => block.id === current.id).status, "active");
+  assert.equal(before.find(block => block.id === "future").status, "paused");
+  const after = await prepareTrainingBlocksForToday(before, date);
+  assert.equal(after.find(block => block.id === current.id).status, "disabled");
+  assert.equal(after.find(block => block.id === "future").status, "active");
+});
+
+test("guide has concise unique tasks and searchable everyday terms", () => {
+  const { guideTopics, searchGuide } = require(fromRoot("src/constants/guideContent.ts"));
+  assert.equal(guideTopics.length, 8);
+  const ids = new Set();
+  for (const topic of guideTopics) {
+    assert.ok(topic.tasks.length);
+    for (const task of topic.tasks) {
+      assert.ok(!ids.has(task.id), `Duplicate guide task: ${task.id}`);
+      ids.add(task.id);
+      assert.ok(task.path && task.question);
+      assert.ok(task.steps.length >= 2 && task.steps.length <= 4);
+    }
+  }
+  for (const [query, expectedId] of [
+    ["create folder", "folder"], ["GYM", "gym"], ["rest timer", "tools"],
+    ["grey weight", "prefill"], ["backup", "backup"], ["rpe optional", "rpe"],
+    ["delete template", "folder-delete"], ["password", "account"],
+  ]) assert.ok(searchGuide(query).some(result => result.task.id === expectedId), query);
+  assert.deepEqual(searchGuide("   "), []);
+  assert.deepEqual(searchGuide("xyz-not-a-feature-987"), []);
+});
 
 test("limits sanitize and clamp user input", () => {
   const {
@@ -292,7 +644,7 @@ test("RPE progress keeps exercise variants and attachments separate", () => {
   );
 });
 
-test("set placeholders keep position and select the best historical set", () => {
+test("set hints use latest warmups and best working sets by position", () => {
   const {
     buildBestHistoricalSetPositionHints,
   } = require(fromRoot("src/utils/setHistoryHints.ts"));
@@ -306,12 +658,13 @@ test("set placeholders keep position and select the best historical set", () => 
   const history = [
     {
       id: 1000,
+      gymId: "gym-a",
       isKg: true,
       fullWorkoutData: [
         {
           ...target,
           sets: [
-            { completed: true, isWarmup: true, weight: "60", reps: "5" },
+            { completed: true, isWarmup: true, weight: "70", reps: "5" },
             { completed: true, isWarmup: true, weight: "80", reps: "3" },
             { completed: true, weight: "100", reps: "5" },
             { completed: true, weight: "90", reps: "8" },
@@ -321,6 +674,7 @@ test("set placeholders keep position and select the best historical set", () => 
     },
     {
       id: 2000,
+      gymId: "gym-a",
       isKg: true,
       fullWorkoutData: [
         {
@@ -341,7 +695,12 @@ test("set placeholders keep position and select the best historical set", () => 
     },
   ];
 
-  const hints = buildBestHistoricalSetPositionHints(target, history, true);
+  const hints = buildBestHistoricalSetPositionHints(
+    target,
+    history,
+    true,
+    "gym-a",
+  );
   assert.deepEqual(hints.warmup, [
     { weight: "65", reps: "5", repsL: "0", repsR: "0" },
     { weight: "80", reps: "5", repsL: "0", repsR: "0" },
@@ -352,7 +711,116 @@ test("set placeholders keep position and select the best historical set", () => 
   ]);
 });
 
-test("set placeholders preserve empty positions, brands, and units", () => {
+test("set hints stay within the selected gym even when machine brands match", () => {
+  const {
+    buildBestHistoricalSetPositionHints,
+  } = require(fromRoot("src/utils/setHistoryHints.ts"));
+
+  const target = {
+    name: "Leg Extension",
+    equipment: "Machine",
+    equipmentTag: "Life Fitness",
+    sets: [{ id: "working-1", weight: "", reps: "" }],
+  };
+  const history = [
+    {
+      id: 1000,
+      gymId: "gym-a",
+      isKg: true,
+      fullWorkoutData: [
+        {
+          ...target,
+          sets: [{ completed: true, weight: "80", reps: "10" }],
+        },
+      ],
+    },
+    {
+      id: 2000,
+      gymId: "gym-b",
+      isKg: true,
+      fullWorkoutData: [
+        {
+          ...target,
+          sets: [{ completed: true, weight: "55", reps: "12" }],
+        },
+      ],
+    },
+  ];
+
+  const gymAHints = buildBestHistoricalSetPositionHints(
+    target,
+    history,
+    true,
+    "gym-a",
+  );
+  const gymBHints = buildBestHistoricalSetPositionHints(
+    target,
+    history,
+    true,
+    "gym-b",
+  );
+
+  assert.equal(gymAHints.working[0].weight, "80");
+  assert.equal(gymBHints.working[0].weight, "55");
+});
+
+test("template slot ids do not hide heavier library exercise history", () => {
+  const {
+    buildBestHistoricalSetPositionHints,
+  } = require(fromRoot("src/utils/setHistoryHints.ts"));
+
+  const target = {
+    name: "Adductor Machine",
+    originalExerciseId: "ex-288",
+    equipment: "Machine",
+    equipmentTag: "Life Fitness",
+  };
+  const history = [
+    {
+      id: 1000,
+      gymId: "gym-a",
+      isKg: true,
+      fullWorkoutData: [
+        {
+          ...target,
+          sets: [{ completed: true, weight: "48.75", reps: "12" }],
+        },
+      ],
+    },
+    {
+      id: 2000,
+      gymId: "gym-a",
+      isKg: true,
+      fullWorkoutData: [
+        {
+          ...target,
+          originalExerciseId: "ex-template-slot",
+          sets: [
+            { completed: true, isWarmup: true, weight: "41.25", reps: "5" },
+            { completed: true, weight: "60", reps: "9" },
+          ],
+        },
+      ],
+    },
+  ];
+
+  const hints = buildBestHistoricalSetPositionHints(
+    target,
+    history,
+    true,
+    "gym-a",
+  );
+
+  assert.deepEqual(hints.working[0], {
+    weight: "60",
+    reps: "9",
+    repsL: "0",
+    repsR: "0",
+  });
+  assert.equal(hints.working[1], undefined);
+});
+
+test("set hints preserve positions, brands, and units", () => {
   const {
     buildBestHistoricalSetPositionHints,
   } = require(fromRoot("src/utils/setHistoryHints.ts"));
@@ -385,13 +853,13 @@ test("set placeholders preserve empty positions, brands, and units", () => {
   ];
 
   const hints = buildBestHistoricalSetPositionHints(target, history, false);
-  assert.equal(hints.working[0], undefined);
   assert.deepEqual(hints.working[1], {
     weight: "220.46",
     reps: "8",
     repsL: "0",
     repsR: "0",
   });
+  assert.equal(hints.working[0], undefined);
 });
 
 test("historical weights become real values while reps stay empty", () => {
@@ -572,7 +1040,7 @@ test("position changes update only incomplete automatic weights", () => {
   assert.equal(completedResult.state["set-2"].mode, "manual");
 });
 
-test("resumed prefill metadata is validated and invalid history is skipped", () => {
+test("resumed prefill metadata preserves positions and custom identities", () => {
   const {
     buildBestHistoricalSetPositionHints,
     reconcileHistoricalWeightPrefills,
@@ -581,7 +1049,8 @@ test("resumed prefill metadata is validated and invalid history is skipped", () 
 
   const exercise = {
     name: "Custom Press",
-    originalExerciseId: "custom-a",
+    originalExerciseId: "custom_a",
+    is_custom: true,
     sets: [
       { id: "auto", weight: "100", reps: "" },
       { id: "legacy", weight: "", reps: "" },
@@ -608,20 +1077,20 @@ test("resumed prefill metadata is validated and invalid history is skipped", () 
         },
         {
           ...exercise,
-          originalExerciseId: "custom-b",
+          originalExerciseId: "custom_b",
           sets: [{ completed: true, weight: "500", reps: "10" }],
         },
       ],
     },
   ];
   const hints = buildBestHistoricalSetPositionHints(exercise, history, true);
-  assert.equal(hints.working[0], undefined);
   assert.deepEqual(hints.working[1], {
     weight: "120",
     reps: "5",
     repsL: "0",
     repsR: "0",
   });
+  assert.equal(hints.working[0], undefined);
 
   const result = reconcileHistoricalWeightPrefills(
     [exercise],
@@ -1085,6 +1554,7 @@ test("backup settings sanitizer keeps only safe supported settings", () => {
     user_metric: "KILOGRAMS".repeat(40),
     rest_time: 90,
     rest_timer_enabled: true,
+    advanced_features_enabled: "true",
     rpe_tracking_enabled: "false",
     plates_kg: [20, 10, 5],
     unknown_key: "remove me",
@@ -1095,6 +1565,7 @@ test("backup settings sanitizer keeps only safe supported settings", () => {
   assert.equal(sanitized.rest_time, 90);
   assert.equal(sanitized.rest_timer_enabled, true);
   assert.equal(sanitized.rpe_tracking_enabled, false);
+  assert.equal(sanitized.advanced_features_enabled, true);
   assert.deepEqual(sanitized.plates_kg, [20, 10, 5]);
   assert.equal(Object.prototype.hasOwnProperty.call(sanitized, "unknown_key"), false);
   assert.equal(Object.prototype.hasOwnProperty.call(sanitized, "plates_lbs"), false);
@@ -1208,6 +1679,247 @@ test("template sharing creates local validated files and rejects tampering", asy
     () => parseTemplateShareFile(JSON.stringify(tampered)),
     /changed|corrupted/,
   );
+});
+
+test("advanced features default off, preserve legacy opt-ins, and override child settings", async () => {
+  const { readAdvancedFeaturesEnabled } = require(fromRoot("src/utils/advancedFeatures.ts"));
+  const { readNextSessionNotesEnabled } = require(fromRoot("src/utils/nextSessionNotes.ts"));
+  const uid = "advanced-test";
+  assert.equal(await readAdvancedFeaturesEnabled(null), false);
+  assert.equal(await readAdvancedFeaturesEnabled(uid), false);
+  await asyncStorageMock.setItem(`@rpe_tracking_enabled_${uid}`, "true");
+  assert.equal(await readAdvancedFeaturesEnabled(uid), true);
+  await asyncStorageMock.setItem(`@next_session_notes_enabled_${uid}`, "true");
+  assert.equal(await readNextSessionNotesEnabled(uid), true);
+  await asyncStorageMock.setItem(`@advanced_features_enabled_${uid}`, "false");
+  assert.equal(await readAdvancedFeaturesEnabled(uid), false);
+  assert.equal(await readNextSessionNotesEnabled(uid), false);
+  await asyncStorageMock.setItem(`@advanced_features_enabled_${uid}`, "true");
+  assert.equal(await readNextSessionNotesEnabled(uid), true);
+});
+
+test("normal split plans apply once and stale sessions cannot consume newer plans", async () => {
+  const {
+    consumeNextSplitSessionPlan,
+    prepareTemplateWithNextSplitSessionPlan,
+    readNextSplitSessionPlan,
+    saveNextSplitSessionPlan,
+  } = require(fromRoot("src/utils/nextSplitSessionPlans.ts"));
+
+  const uid = "split-plan-user";
+  const slot = {
+    folderId: "upper-lower",
+    dayNumber: 1,
+    templateId: "upper-a",
+  };
+  const template = {
+    id: "upper-a",
+    name: "Upper A",
+    exercises: [
+      {
+        id: "bench",
+        name: "Barbell Bench Press",
+        sets: [
+          { isWarmup: true },
+          { isWarmup: false },
+          { isWarmup: false },
+        ],
+      },
+    ],
+  };
+
+  const firstDraft = JSON.parse(JSON.stringify(template));
+  firstDraft.exercises[0].sets[1].plannedWeight = "120";
+  firstDraft.exercises[0].sets[2].plannedReps = "5";
+  firstDraft.exercises[0].sets[2].targetRpe = "8";
+  const firstPlan = await saveNextSplitSessionPlan(uid, slot, firstDraft);
+  assert.ok(firstPlan?.id);
+  const disabled = await prepareTemplateWithNextSplitSessionPlan(uid, slot, template);
+  assert.equal(disabled.context, null);
+  assert.equal(disabled.template.exercises[0].sets[1].plannedWeight, undefined);
+  assert.equal((await readNextSplitSessionPlan(uid, slot))?.id, firstPlan.id);
+  await asyncStorageMock.setItem(`@advanced_features_enabled_${uid}`, "true");
+  const prepared = await prepareTemplateWithNextSplitSessionPlan(
+    uid,
+    slot,
+    template,
+  );
+  assert.equal(prepared.template.exercises[0].sets[0].plannedWeight, undefined);
+  assert.equal(prepared.template.exercises[0].sets[1].plannedWeight, "120");
+  assert.equal(prepared.template.exercises[0].sets[1].plannedReps, undefined);
+  assert.equal(prepared.template.exercises[0].sets[2].plannedReps, "5");
+  assert.equal(prepared.template.exercises[0].sets[2].targetRpe, "8");
+  assert.equal(template.exercises[0].sets[1].plannedWeight, undefined);
+
+  const revisedTemplate = JSON.parse(JSON.stringify(firstDraft));
+  revisedTemplate.exercises[0].sets[1].plannedWeight = "125";
+  const revisedPlan = await saveNextSplitSessionPlan(uid, slot, revisedTemplate);
+  assert.notEqual(revisedPlan?.id, prepared.context?.planId);
+  assert.equal(
+    await consumeNextSplitSessionPlan(uid, prepared.context),
+    false,
+  );
+  assert.equal((await readNextSplitSessionPlan(uid, slot))?.id, revisedPlan?.id);
+
+  const revisedPrepared = await prepareTemplateWithNextSplitSessionPlan(
+    uid,
+    slot,
+    template,
+  );
+  assert.equal(revisedPrepared.template.exercises[0].sets[1].plannedWeight, "125");
+  assert.equal(
+    await consumeNextSplitSessionPlan(uid, revisedPrepared.context),
+    true,
+  );
+  assert.equal(await readNextSplitSessionPlan(uid, slot), null);
+});
+
+test("training blocks generate isolated weeks, deload safely, and resolve calendar days", () => {
+  const {
+    addLocalDays,
+    clearTrainingBlockPlannedValues,
+    createTrainingBlock,
+    findFutureRestDatesInWeek,
+    getTrainingBlockOccurrence,
+    regenerateTrainingBlockWeek,
+    resumeTrainingBlock,
+    rescheduleOccurrenceToRestDay,
+    skipTrainingBlockOccurrence,
+    startOfLocalDay,
+    updateTrainingBlockDay,
+  } = require(fromRoot("src/utils/trainingBlocks.ts"));
+
+  const startDate = startOfLocalDay(new Date(2026, 8, 28));
+  const template = {
+    id: "upper",
+    name: "Upper",
+    exercises: [
+      {
+        id: "bench",
+        name: "Barbell Bench Press",
+        sets: [
+          { isWarmup: true },
+          { isWarmup: false },
+          { isWarmup: false },
+          { isWarmup: false },
+        ],
+      },
+      {
+        id: "row",
+        name: "Cable Row",
+        sets: [{ isWarmup: false }],
+      },
+    ],
+  };
+  const block = createTrainingBlock({
+    name: "Strength Block",
+    startDate,
+    weekCount: 4,
+    deloadWeeks: [4],
+    unit: "KG",
+    sourceDays: [
+      { dayNumber: 1, type: "template", templateId: "upper" },
+      { dayNumber: 2, type: "rest", templateId: null },
+      { dayNumber: 3, type: "rest", templateId: null },
+    ],
+    templates: [template],
+  });
+
+  const normalBenchSets = block.weeks[0].days[0].template.exercises[0].sets;
+  const deloadBenchSets = block.weeks[3].days[0].template.exercises[0].sets;
+  const deloadRowSets = block.weeks[3].days[0].template.exercises[1].sets;
+  assert.equal(normalBenchSets.filter((set) => !set.isWarmup).length, 3);
+  assert.equal(deloadBenchSets.filter((set) => !set.isWarmup).length, 2);
+  assert.equal(deloadRowSets.filter((set) => !set.isWarmup).length, 1);
+  assert.equal(block.weeks[0].deloadMode, null);
+  assert.equal(block.weeks[3].deloadMode, "reduceSets");
+
+  const sameSetsDeload = regenerateTrainingBlockWeek(block, 4, "keepSets");
+  assert.equal(sameSetsDeload.weeks[3].isDeload, true);
+  assert.equal(sameSetsDeload.weeks[3].deloadMode, "keepSets");
+  assert.equal(
+    sameSetsDeload.weeks[3].days[0].template.exercises[0].sets.filter(
+      (set) => !set.isWarmup,
+    ).length,
+    3,
+  );
+
+  const standardWeek = regenerateTrainingBlockWeek(sameSetsDeload, 4, null);
+  assert.equal(standardWeek.weeks[3].isDeload, false);
+  assert.equal(standardWeek.weeks[3].deloadMode, null);
+  assert.equal(standardWeek.deloadWeeks.includes(4), false);
+
+  const keepSetsBlock = createTrainingBlock({
+    name: "Technique Block",
+    startDate,
+    weekCount: 4,
+    deloadWeeks: [4],
+    deloadMode: "keepSets",
+    unit: "KG",
+    sourceDays: [
+      { dayNumber: 1, type: "template", templateId: "upper" },
+    ],
+    templates: [template],
+  });
+  assert.equal(keepSetsBlock.weeks[3].deloadMode, "keepSets");
+  assert.equal(
+    keepSetsBlock.weeks[3].days[0].template.exercises[0].sets.filter(
+      (set) => !set.isWarmup,
+    ).length,
+    3,
+  );
+
+  const first = getTrainingBlockOccurrence(block, startDate);
+  const looped = getTrainingBlockOccurrence(block, addLocalDays(startDate, 28));
+  assert.equal(first.displayName, "W1D1 · Upper");
+  assert.equal(looped.weekNumber, 1);
+  assert.equal(looped.dayNumber, 1);
+  assert.equal(looped.cycleNumber, 1);
+
+  const plannedDay = JSON.parse(JSON.stringify(block.weeks[0].days[0]));
+  plannedDay.template.exercises[0].sets[1].plannedWeight = "150";
+  plannedDay.template.exercises[0].sets[1].plannedReps = "2";
+  plannedDay.template.exercises[0].sets[1].targetRpe = "8";
+  const planned = updateTrainingBlockDay(block, 1, 1, plannedDay);
+  assert.equal(
+    planned.weeks[0].days[0].template.exercises[0].sets[1].plannedWeight,
+    "150",
+  );
+  const cleared = clearTrainingBlockPlannedValues(planned);
+  assert.equal(
+    cleared.weeks[0].days[0].template.exercises[0].sets[1].plannedWeight,
+    undefined,
+  );
+
+  const moved = rescheduleOccurrenceToRestDay(
+    block,
+    startDate,
+    addLocalDays(startDate, 2),
+  );
+  assert.equal(getTrainingBlockOccurrence(moved, startDate).day.type, "rest");
+  assert.equal(
+    getTrainingBlockOccurrence(moved, addLocalDays(startDate, 2)).day.type,
+    "template",
+  );
+  const futureRestDates = findFutureRestDatesInWeek(
+    block,
+    startDate,
+    addLocalDays(startDate, 2),
+  );
+  assert.equal(futureRestDates[0], addLocalDays(startDate, 2));
+  assert.equal(futureRestDates.includes(addLocalDays(startDate, 1)), false);
+
+  const skipped = skipTrainingBlockOccurrence(block, startDate);
+  assert.equal(getTrainingBlockOccurrence(skipped, startDate).day.type, "rest");
+  assert.equal(getTrainingBlockOccurrence(skipped, startDate).day.label, "Skipped");
+
+  const futureResumeDate = addLocalDays(Date.now(), 5);
+  const waitingToResume = resumeTrainingBlock(block, 2, 3, futureResumeDate);
+  assert.equal(waitingToResume.status, "paused");
+  assert.equal(waitingToResume.pauseState.weekNumber, 2);
+  assert.equal(waitingToResume.pauseState.dayNumber, 3);
+  assert.equal(waitingToResume.pauseState.resumeDate, futureResumeDate);
+  assert.equal(getTrainingBlockOccurrence(waitingToResume, Date.now()), null);
 });
 
 (async () => {

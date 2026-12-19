@@ -126,6 +126,8 @@ export default function LoginScreen() {
             `@auto_check_enabled_${uid}`,
             data.autoCheckEnabled.toString(),
           );
+        if (data.advancedFeaturesEnabled !== undefined)
+          await AsyncStorage.setItem(`@advanced_features_enabled_${uid}`, String(data.advancedFeaturesEnabled));
         if (data.rpeTrackingEnabled !== undefined)
           await AsyncStorage.setItem(
             `@rpe_tracking_enabled_${uid}`,

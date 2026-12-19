@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { readAdvancedFeaturesEnabled } from "../utils/advancedFeatures";
 import {
   KeyboardAvoidingView,
   Modal,
@@ -410,6 +411,7 @@ export default function ProgressStatsScreen({ navigation }: any) {
   const [selectedGymId, setSelectedGymId] = useState("ALL");
   const [selectedBrand, setSelectedBrand] = useState("ALL");
   const [rpePreferenceEnabled, setRpePreferenceEnabled] = useState(false);
+  const [advancedEnabled, setAdvancedEnabled] = useState(false);
   const [selectedRpeExerciseKey, setSelectedRpeExerciseKey] = useState<
     string | null
   >(null);
@@ -436,6 +438,7 @@ export default function ProgressStatsScreen({ navigation }: any) {
         `@rpe_tracking_enabled_${uid}`,
       );
       setRpePreferenceEnabled(rpePreference === "true");
+      setAdvancedEnabled(await readAdvancedFeaturesEnabled(uid));
 
       const savedGyms = await AsyncStorage.getItem(`@user_gyms_${uid}`);
       setGyms(savedGyms ? safeJsonParse(savedGyms, []) : []);
@@ -472,6 +475,7 @@ export default function ProgressStatsScreen({ navigation }: any) {
         `@rpe_tracking_enabled_${uid}`,
       );
       setRpePreferenceEnabled(rpePreference === "true");
+      setAdvancedEnabled(await readAdvancedFeaturesEnabled(uid));
 
       const savedGyms = await AsyncStorage.getItem(`@user_gyms_${uid}`);
       setGyms(savedGyms ? safeJsonParse(savedGyms, []) : []);
@@ -714,7 +718,7 @@ export default function ProgressStatsScreen({ navigation }: any) {
     [history],
   );
 
-  const showRpeAnalytics = hasAnyRpeData || rpePreferenceEnabled;
+  const showRpeAnalytics = advancedEnabled && (hasAnyRpeData || rpePreferenceEnabled);
 
   useEffect(() => {
     if (!showRpeAnalytics && chartMetric === "rpe") {

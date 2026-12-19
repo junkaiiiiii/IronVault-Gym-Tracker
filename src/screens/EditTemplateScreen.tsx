@@ -8,6 +8,7 @@ import {
   KeyboardAvoidingView,
   Platform,
   Modal,
+  Alert,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { usePreventRemove } from "@react-navigation/native";
@@ -62,6 +63,13 @@ import { LIMITS, cleanLimitedText, limitText } from "../constants/limits";
 import CustomAttachmentModal from "../components/CustomAttachmentModal";
 import CustomAlert from "../components/CustomAlert";
 import BlockingOverlay from "../components/BlockingOverlay";
+import { applyBlockExerciseChanges, hasBlockExerciseChanges, sameBlockExercise } from "../utils/blockExerciseChanges";
+import {
+  loadTrainingBlocks,
+  saveTrainingBlocks,
+  updateTrainingBlockDay,
+  getTrainingBlockOccurrence,
+} from "../utils/trainingBlocks";
 
 const serializeTemplateDraft = (templateName: string, exercises: any[]) => {
   return JSON.stringify({
@@ -171,6 +179,7 @@ export default function EditTemplateScreen({ navigation, route }: any) {
   const isTemplateSaveBlocking = templateSaveMessage.length > 0;
   const templateData = route.params?.templateData;
   const duplicateTemplateData = route.params?.duplicateTemplateData;
+  const trainingBlockContext = route.params?.trainingBlockContext;
 
   const showInfo = (
     title: string,
@@ -769,14 +778,14 @@ export default function EditTemplateScreen({ navigation, route }: any) {
         ? safeJsonParse<any[]>(raw, []).filter((t: any) => t)
         : [];
 
-      if (!editingId && list.length >= LIMITS.templatesPerUser) {
+      if (!trainingBlockContext && !editingId && list.length >= LIMITS.templatesPerUser) {
         showInfo("Template Limit Reached", "You can save up to 50 templates.");
         return;
       }
 
       const finalName =
         cleanLimitedText(name, LIMITS.nameChars) || "New Template";
-      const isDuplicate = list.some(
+      const isDuplicate = !trainingBlockContext && list.some(
         (t: any) =>
           t.name.trim().toLowerCase() === finalName.toLowerCase() &&
           t.id !== editingId,
@@ -851,6 +860,124 @@ export default function EditTemplateScreen({ navigation, route }: any) {
           sets: generatedSets,
         };
       });
+
+      if (trainingBlockContext) {
+        const storedBlocks = await loadTrainingBlocks(uid);
+        const block = storedBlocks.find(
+          (item) => item.id === trainingBlockContext.blockId,
+        );
+        const week = block?.weeks.find(
+          (item) => item.weekNumber === trainingBlockContext.weekNumber,
+        );
+        const day = week?.days.find(
+          (item) => item.dayNumber === trainingBlockContext.dayNumber,
+        );
+        if (!block || !day || day.type !== "template") {
+          throw new Error("Training block day no longer exists.");
+        }
+
+        const previousById = new Map(
+          (day.template?.exercises || []).map((exercise: any) => [
+            String(exercise?.id || ""),
+            exercise,
+          ]),
+        );
+        const blockExercises = exercisesToSave.map((exercise: any) => {
+          const candidate: any = previousById.get(String(exercise.id || ""));
+          const previous = sameBlockExercise(candidate, exercise) ? candidate : undefined;
+          const previousWarmups = (previous?.sets || []).filter(
+            (set: any) => !!set.isWarmup,
+          );
+          const previousWorking = (previous?.sets || []).filter(
+            (set: any) => !set.isWarmup,
+          );
+          let warmupIndex = 0;
+          let workingIndex = 0;
+          return {
+            ...exercise,
+            sets: exercise.sets.map((set: any) => {
+              const oldSet = set.isWarmup
+                ? previousWarmups[warmupIndex++]
+                : previousWorking[workingIndex++];
+              return {
+                isWarmup: !!set.isWarmup,
+                plannedWeight: oldSet?.plannedWeight,
+                plannedReps: oldSet?.plannedReps,
+                targetRpe: oldSet?.targetRpe,
+              };
+            }),
+          };
+        });
+        const nextTemplate = {
+          ...day.template,
+          name: finalName,
+          exercises: blockExercises,
+          updatedAt: Date.now(),
+        };
+        const nextDay = {
+          ...day,
+          label:
+            day.label === day.template?.name ? finalName : day.label,
+          template: nextTemplate,
+        };
+        const beforeExercises = day.template?.exercises || [];
+        let applyForward = false;
+        const occurrence = getTrainingBlockOccurrence(block);
+        const canApplyForward = trainingBlockContext.weekNumber < block.weekCount &&
+          (!occurrence || trainingBlockContext.weekNumber >= occurrence.weekNumber) &&
+          hasBlockExerciseChanges(beforeExercises, blockExercises);
+        if (canApplyForward) {
+          setTemplateSaveMessage("");
+          const choice = await new Promise<string>((resolve) => Alert.alert(
+            "Apply Exercise Changes?",
+            `Also apply added, removed and replaced exercises to D${trainingBlockContext.dayNumber} in later weeks? Existing plans for unchanged exercises will be kept.`,
+            [
+              { text: "Cancel", style: "cancel", onPress: () => resolve("cancel") },
+              { text: "This Day Only", onPress: () => resolve("day") },
+              { text: "This + Later Weeks", onPress: () => resolve("forward") },
+            ], { cancelable: false },
+          ));
+          if (choice === "cancel") return;
+          applyForward = choice === "forward";
+          setTemplateSaveMessage("Saving training day...");
+        }
+        let updatedBlock = updateTrainingBlockDay(block, trainingBlockContext.weekNumber, trainingBlockContext.dayNumber, nextDay);
+        if (applyForward) {
+          const historyRaw = await AsyncStorage.getItem(`@workout_history_${uid}`);
+          const history = safeJsonParse<any[]>(historyRaw || "[]", []);
+          const activeRaw = await AsyncStorage.getItem(`@active_session_${uid}`);
+          const active = safeJsonParse<any>(activeRaw || "{}", {}).trainingBlockContext;
+          for (const futureWeek of block.weeks) {
+            if (futureWeek.weekNumber <= trainingBlockContext.weekNumber) continue;
+            const futureDay = futureWeek.days.find((entry) => entry.dayNumber === trainingBlockContext.dayNumber);
+            if (!futureDay?.template || futureDay.type !== "template") continue;
+            const cycle = occurrence?.cycleNumber || 0;
+            if (history.some((session: any) => session.trainingBlockId === block.id && session.trainingBlockCycle === cycle && session.trainingBlockWeek === futureWeek.weekNumber && session.trainingBlockDay === futureDay.dayNumber) ||
+                (active?.blockId === block.id && active.cycleNumber === cycle && active.weekNumber === futureWeek.weekNumber && active.dayNumber === futureDay.dayNumber)) continue;
+            const exercises = cleanInvalidSupersets(applyBlockExerciseChanges(beforeExercises, blockExercises, futureDay.template.exercises || [], futureWeek.isDeload && futureWeek.deloadMode !== "keepSets" && !(week?.isDeload && week.deloadMode !== "keepSets")));
+            if (exercises.length > LIMITS.exercisesPerWorkout || !exercises.length) {
+              showInfo("Cannot Apply to Later Weeks", "A later day would be empty or exceed the exercise limit. Nothing was saved. Choose This Day Only or adjust the exercises.");
+              return;
+            }
+            updatedBlock = updateTrainingBlockDay(updatedBlock, futureWeek.weekNumber, futureDay.dayNumber, { ...futureDay, template: { ...futureDay.template, exercises } });
+          }
+        }
+        await saveTrainingBlocks(
+          storedBlocks.map((item) =>
+            item.id === block.id
+              ? updatedBlock
+              : item,
+          ),
+        );
+        setSelected(cleanedSelected);
+        setInitialDraftSnapshot(
+          serializeTemplateDraft(finalName, cleanedSelected),
+        );
+        allowTemplateLeaveRef.current = true;
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+        setSuccessAlertVisible(true);
+        return;
+      }
 
       let updatedTemplates;
       let newTemplateId: string | null = null;

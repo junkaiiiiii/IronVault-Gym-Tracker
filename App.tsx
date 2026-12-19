@@ -21,6 +21,7 @@ import { auth, db } from "./src/config/firebaseConfig";
 import { doc, getDoc } from "firebase/firestore";
 import { syncEverythingWithCloud } from "./src/utils/firebaseSync";
 import { Colors, Shadows } from "./src/theme";
+import ScreenLoading, { isScreenLoading } from "./src/components/ScreenLoading";
 
 import LoginScreen from "./src/screens/LoginScreen";
 import InitialSetupScreen from "./src/screens/InitialSetupScreen";
@@ -33,6 +34,7 @@ import TemplatesScreen from "./src/screens/TemplatesScreen";
 import EditTemplateScreen from "./src/screens/EditTemplateScreen";
 import ManageExercisesScreen from "./src/screens/ManageExercisesScreen";
 import SearchScreen from "./src/screens/SearchScreen";
+import TrainingBlocksScreen from "./src/screens/TrainingBlocksScreen";
 import OnboardingGuide from "./src/components/OnboardingGuide";
 import LegalAcceptanceGate from "./src/components/LegalAcceptanceGate";
 
@@ -69,7 +71,9 @@ function MainTabs() {
   const tabBarHeight = 62 + bottomInset;
 
   return (
+    <View style={{ flex: 1 }}>
     <Tab.Navigator
+      screenListeners={{ tabPress: (event) => { if (isScreenLoading()) event.preventDefault(); } }}
       initialRouteName="HomeTab"
       screenOptions={({ route }) => ({
         headerShown: false,
@@ -128,6 +132,8 @@ function MainTabs() {
       />
       <Tab.Screen name="Settings" component={SettingsScreen} />
     </Tab.Navigator>
+    <ScreenLoading />
+    </View>
   );
 }
 
@@ -231,12 +237,15 @@ export default function App() {
   }, [isFirstTime, routePendingTemplateImport, user]);
 
   useEffect(() => {
+    let generation = 0;
     const unsubscribe = onAuthStateChanged(auth, async (authenticatedUser) => {
+      const request = ++generation;
       if (authenticatedUser) {
         const setupComplete = await AsyncStorage.getItem(
           `@setup_complete_${authenticatedUser.uid}`,
         );
 
+        if (request !== generation) return;
         if (setupComplete === "true") {
           setIsFirstTime(false);
           syncEverythingWithCloud().catch((error) => {
@@ -246,12 +255,14 @@ export default function App() {
           try {
             const userRef = doc(db, "users", authenticatedUser.uid);
             const userSnap = await getDoc(userRef);
+            if (request !== generation) return;
 
             if (userSnap.exists() && userSnap.data().username) {
               await AsyncStorage.setItem(
                 `@setup_complete_${authenticatedUser.uid}`,
                 "true",
               );
+              if (request !== generation) return;
               setIsFirstTime(false);
               syncEverythingWithCloud().catch((error) => {
                 console.log("Background full app sync skipped:", error);
@@ -260,6 +271,7 @@ export default function App() {
               setIsFirstTime(true);
             }
           } catch (error) {
+            if (request !== generation) return;
             console.log("Error checking cloud status:", error);
             setIsFirstTime(true);
           }
@@ -267,10 +279,10 @@ export default function App() {
       }
 
       setUser(authenticatedUser);
-      if (initializing) setInitializing(false);
+      setInitializing(false);
     });
-    return unsubscribe;
-  }, [initializing]);
+    return () => { generation++; unsubscribe(); };
+  }, []);
 
   if (initializing) {
     return (
@@ -331,6 +343,14 @@ export default function App() {
                     <Stack.Screen
                       name="EditTemplate"
                       component={EditTemplateScreen}
+                      options={{
+                        gestureEnabled: true,
+                        gestureDirection: "horizontal",
+                      }}
+                    />
+                    <Stack.Screen
+                      name="TrainingBlocks"
+                      component={TrainingBlocksScreen}
                       options={{
                         gestureEnabled: true,
                         gestureDirection: "horizontal",

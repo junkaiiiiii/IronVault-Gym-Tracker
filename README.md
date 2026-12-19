@@ -35,6 +35,8 @@ IronVault is an iPhone workout tracker designed around how people actually train
 
 - Live workout logging with warm-up and working sets, supersets, rest timers, RPE, notes, and plate calculations
 - Reusable workout templates with folders, duplication, ordering, variants, and per-gym exercise replacements
+- Optional next-session weight, rep, and target RPE planning for ordinary training splits
+- Multi-week training blocks with planned working sets, deload weeks, calendar scheduling, pausing, and repeat cycles
 - Exercise library with search, filters, favourites, custom exercises, machine brands, and cable attachments
 - Position-aware historical weight prefilling that respects exercise, variant, attachment, and machine brand
 - Personal records, exercise history, workout history, and weekly or monthly progress trends

@@ -1,4 +1,5 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
+import { readAdvancedFeaturesEnabled } from "./advancedFeatures";
 import { LIMITS, cleanLimitedText } from "../constants/limits";
 
 type NoteMap = Record<string, string>;
@@ -94,6 +95,7 @@ export const readNextSessionNotesEnabled = async (
 ): Promise<boolean> => {
   if (!uid) return false;
   try {
+    if (!(await readAdvancedFeaturesEnabled(uid))) return false;
     return (
       (await AsyncStorage.getItem(getNextSessionNotesEnabledKey(uid))) === "true"
     );

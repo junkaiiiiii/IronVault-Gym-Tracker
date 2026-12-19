@@ -30,6 +30,7 @@ service cloud.firestore {
         'restTimerEnabled',
         'timerEnabled',
         'autoCheckEnabled',
+        'advancedFeaturesEnabled',
         'rpeTrackingEnabled',
         'plateCalcEnabled',
         'nextSessionNotesEnabled',
@@ -66,6 +67,8 @@ service cloud.firestore {
         || request.resource.data.timerEnabled is bool)
       && (!keys.hasAny(['autoCheckEnabled'])
         || request.resource.data.autoCheckEnabled is bool)
+      && (!keys.hasAny(['advancedFeaturesEnabled'])
+        || request.resource.data.advancedFeaturesEnabled is bool)
       && (!keys.hasAny(['rpeTrackingEnabled'])
         || request.resource.data.rpeTrackingEnabled is bool)
       && (!keys.hasAny(['plateCalcEnabled'])
@@ -124,6 +127,11 @@ service cloud.firestore {
         'timestamp',
         'totalPausedMs',
         'rpeTrackingEnabled',
+        'trainingBlockId',
+        'trainingBlockCycle',
+        'trainingBlockWeek',
+        'trainingBlockDay',
+        'trainingBlockDeload',
         'prs'
       ];
     }
@@ -163,6 +171,26 @@ service cloud.firestore {
         && request.resource.data.totalPausedMs <= 86400000)
       && (!keys.hasAny(['rpeTrackingEnabled'])
         || request.resource.data.rpeTrackingEnabled is bool)
+      && (!keys.hasAny(['trainingBlockId'])
+        || request.resource.data.trainingBlockId == null
+        || isValidString(request.resource.data.trainingBlockId, 1, 100))
+      && (!keys.hasAny(['trainingBlockCycle'])
+        || request.resource.data.trainingBlockCycle == null
+        || request.resource.data.trainingBlockCycle is int
+        && request.resource.data.trainingBlockCycle >= 0)
+      && (!keys.hasAny(['trainingBlockWeek'])
+        || request.resource.data.trainingBlockWeek == null
+        || request.resource.data.trainingBlockWeek is int
+        && request.resource.data.trainingBlockWeek >= 1
+        && request.resource.data.trainingBlockWeek <= 24)
+      && (!keys.hasAny(['trainingBlockDay'])
+        || request.resource.data.trainingBlockDay == null
+        || request.resource.data.trainingBlockDay is int
+        && request.resource.data.trainingBlockDay >= 1
+        && request.resource.data.trainingBlockDay <= 7)
+      && (!keys.hasAny(['trainingBlockDeload'])
+        || request.resource.data.trainingBlockDeload == null
+        || request.resource.data.trainingBlockDeload is bool)
       && (!keys.hasAny(['prs'])
         || request.resource.data.prs is list
         && request.resource.data.prs.size() <= 100);
@@ -257,6 +285,71 @@ service cloud.firestore {
           && request.resource.data.deletedVariantValues.size() <= 1000);
     }
 
+    function validTrainingBlockMetadata(blockId) {
+      return request.resource.data.keys().hasOnly([
+          'id',
+          'name',
+          'startDate',
+          'weekCount',
+          'deloadWeeks',
+          'repeat',
+          'status',
+          'unit',
+          'sourceDays',
+          'pauseState',
+          'scheduleOverrides',
+          'acknowledgedThrough',
+          'participationStartDate',
+          'lastPreparedCycle',
+          'createdAt',
+          'updatedAt',
+          'deletedAt'
+        ])
+        && request.resource.data.id == blockId
+        && request.resource.data.updatedAt is number
+        && (request.resource.data.keys().hasAny(['deletedAt'])
+          && request.resource.data.deletedAt is number
+          || request.resource.data.name is string
+          && request.resource.data.name.size() >= 1
+          && request.resource.data.name.size() <= 50
+          && request.resource.data.startDate is number
+          && request.resource.data.weekCount is int
+          && request.resource.data.weekCount >= 3
+          && request.resource.data.weekCount <= 24
+          && request.resource.data.deloadWeeks is list
+          && request.resource.data.deloadWeeks.size() <= 24
+          && request.resource.data.repeat is bool
+          && request.resource.data.status in ['scheduled', 'active', 'paused', 'disabled']
+          && request.resource.data.unit in ['KG', 'LBS']
+          && request.resource.data.sourceDays is list
+          && request.resource.data.sourceDays.size() == 7
+          && request.resource.data.scheduleOverrides is map
+          && (!request.resource.data.keys().hasAny(['participationStartDate'])
+            || request.resource.data.participationStartDate is number)
+          && request.resource.data.createdAt is number);
+    }
+
+    function validTrainingBlockWeek(weekId) {
+      return request.resource.data.keys().hasOnly([
+          'id',
+          'weekNumber',
+          'isDeload',
+          'deloadMode',
+          'days',
+          'updatedAt'
+        ])
+        && request.resource.data.id is string
+        && request.resource.data.weekNumber is int
+        && request.resource.data.weekNumber >= 1
+        && request.resource.data.weekNumber <= 24
+        && request.resource.data.isDeload is bool
+        && (!request.resource.data.keys().hasAny(['deloadMode'])
+          || request.resource.data.deloadMode in [null, 'reduceSets', 'keepSets'])
+        && request.resource.data.days is list
+        && request.resource.data.days.size() == 7
+        && request.resource.data.updatedAt is number;
+    }
+
     match /usernames/{username} {
       // Anyone signed in may check one exact username for availability. Queries
       // must be scoped to the caller's uid so the reservation index cannot be
@@ -314,6 +407,20 @@ service cloud.firestore {
         allow read, delete: if isOwner(userId);
         allow create: if isOwner(userId) && validConfigCreate(configId);
         allow update: if isOwner(userId) && validConfigUpdate(configId);
+      }
+
+      match /trainingBlocks/{blockId} {
+        allow read: if isOwner(userId);
+        allow create, update: if isOwner(userId)
+          && validTrainingBlockMetadata(blockId);
+        allow delete: if isOwner(userId);
+
+        match /weeks/{weekId} {
+          allow read: if isOwner(userId);
+          allow create, update: if isOwner(userId)
+            && validTrainingBlockWeek(weekId);
+          allow delete: if isOwner(userId);
+        }
       }
     }
 

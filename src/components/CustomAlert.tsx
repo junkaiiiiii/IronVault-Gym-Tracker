@@ -21,6 +21,7 @@ interface CustomAlertProps {
   message?: string;
   buttons: AlertButton[];
   onClose: () => void;
+  inline?: boolean;
 }
 
 export default function CustomAlert({
@@ -29,6 +30,7 @@ export default function CustomAlert({
   message,
   buttons,
   onClose,
+  inline = false,
 }: CustomAlertProps) {
   // If there are 3 buttons (like the Leave Workout menu), stack them vertically.
   // If 1 or 2 buttons, put them side-by-side.
@@ -36,6 +38,10 @@ export default function CustomAlert({
   const runAfterAlertCloses = (action?: () => unknown) => {
     onClose();
     if (!action) return;
+    if (inline) {
+      action();
+      return;
+    }
 
     setTimeout(() => {
       InteractionManager.runAfterInteractions(() => {
@@ -44,8 +50,14 @@ export default function CustomAlert({
     }, 120);
   };
 
+  if (inline && !visible) return null;
+  const Container = inline ? View : Modal;
   return (
-    <Modal visible={visible} transparent animationType="fade">
+    <Container
+      {...(inline
+        ? { style: [StyleSheet.absoluteFillObject, { zIndex: 1000 }] }
+        : { visible, transparent: true, animationType: "fade" as const })}
+    >
       <TouchableOpacity
         style={styles.overlay}
         activeOpacity={1}
@@ -97,7 +109,7 @@ export default function CustomAlert({
           </View>
         </TouchableOpacity>
       </TouchableOpacity>
-    </Modal>
+    </Container>
   );
 }
 

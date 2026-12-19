@@ -1,4 +1,8 @@
+import { planningStyles } from "../constants/planningStyles";
 import React, { useCallback, useState, useEffect, useMemo, useRef } from "react";
+import NativeDateTimeField from "../components/NativeDateTimeField";
+import { localDayDate } from "../utils/dateSelection";
+import { readAdvancedFeaturesEnabled } from "../utils/advancedFeatures";
 import {
   View,
   Text,
@@ -42,12 +46,19 @@ import {
 import CustomAlert from "../components/CustomAlert";
 import UndoToast from "../components/UndoToast";
 import BlockingOverlay from "../components/BlockingOverlay";
+import { useScreenLoad } from "../components/ScreenLoading";
 import {
   formatExerciseDisplayName,
   genId,
   getSupersetGroups,
 } from "../utils/helpers";
-import { LIMITS, cleanLimitedText, limitText } from "../constants/limits";
+import {
+  LIMITS,
+  cleanLimitedText,
+  limitText,
+  sanitizeRepsInput,
+  sanitizeSetWeightInput,
+} from "../constants/limits";
 import {
   TEMPLATE_SHARE_MIME_TYPE,
   TemplateImportPreview,
@@ -67,6 +78,22 @@ import {
   readTemplateNextSessionNotes,
   writeTemplateNextSessionNote,
 } from "../utils/nextSessionNotes";
+import {
+  TrainingBlock,
+  findCurrentTrainingBlockOccurrence,
+  loadTrainingBlocks,
+  prepareTrainingBlocksForToday,
+  saveTrainingBlocks,
+} from "../utils/trainingBlocks";
+import { formatRpeValue, sanitizeRpeInput } from "../utils/rpe";
+import {
+  SplitSessionPlanSlot,
+  applyNextSplitSessionPlan,
+  clearNextSplitSessionPlan,
+  prepareTemplateWithNextSplitSessionPlan,
+  readNextSplitSessionPlan,
+  saveNextSplitSessionPlan,
+} from "../utils/nextSplitSessionPlans";
 
 type SplitDay = {
   dayNumber: number;
@@ -83,6 +110,9 @@ type TemplateFolder = {
   startDate?: number;
   createdAt?: number;
   updatedAt?: number;
+  pausedAt?: number | null;
+  pausedDayNumber?: number | null;
+  resumeDate?: number | null;
 };
 
 type TemplateUndoState = {
@@ -115,10 +145,72 @@ const formatSplitStartDate = (value?: number) => {
   });
 };
 
+const parseSplitDateInput = (value: string) => {
+  const match = String(value || "")
+    .trim()
+    .match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return null;
+  const date = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+  if (
+    date.getFullYear() !== Number(match[1]) ||
+    date.getMonth() !== Number(match[2]) - 1 ||
+    date.getDate() !== Number(match[3])
+  ) {
+    return null;
+  }
+  return startOfLocalDay(date.getTime());
+};
+
+const formatSplitDateInput = (value = Date.now()) => {
+  const date = new Date(value);
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+};
+
 const startOfLocalDay = (value: number) => {
   const date = new Date(value);
   date.setHours(0, 0, 0, 0);
   return date.getTime();
+};
+
+const addLocalDays = (value: number, days: number) => {
+  const date = new Date(startOfLocalDay(value));
+  date.setDate(date.getDate() + days);
+  return date.getTime();
+};
+
+const getLocalCalendarDayDifference = (later: number, earlier: number) => {
+  const laterDate = new Date(startOfLocalDay(later));
+  const earlierDate = new Date(startOfLocalDay(earlier));
+  return Math.round(
+    (Date.UTC(
+      laterDate.getFullYear(),
+      laterDate.getMonth(),
+      laterDate.getDate(),
+    ) -
+      Date.UTC(
+        earlierDate.getFullYear(),
+        earlierDate.getMonth(),
+        earlierDate.getDate(),
+      )) /
+      86400000,
+  );
+};
+
+const getSplitDayNumber = (folder: TemplateFolder) => {
+  if (folder.pausedAt && folder.pausedDayNumber) {
+    return Math.max(
+      1,
+      Math.min(folder.cycleLength, Number(folder.pausedDayNumber)),
+    );
+  }
+  const diffDays = Math.max(
+    0,
+    getLocalCalendarDayDifference(
+      Date.now(),
+      folder.startDate || folder.createdAt || Date.now(),
+    ),
+  );
+  return (diffDays % folder.cycleLength) + 1;
 };
 
 const normalizeSplitDays = (
@@ -199,15 +291,28 @@ export default function TemplatesScreen({ navigation, route }: any) {
   const [templates, setTemplates] = useState<any[]>([]);
   const [folders, setFolders] = useState<TemplateFolder[]>([]);
   const [history, setHistory] = useState<any[]>([]);
+  const [trainingBlocks, setTrainingBlocks] = useState<TrainingBlock[]>([]);
+  const [advancedEnabled, setAdvancedEnabled] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const listRef = useRef<FlatList<any>>(null);
   const handledExternalImportRef = useRef("");
+  const openedActiveBlockRef = useRef(false);
   const [activeFolderId, setActiveFolderId] = useState<string>("All");
   const [activeSplitFolderId, setActiveSplitFolderId] = useState<string | null>(
     null,
   );
+  const [metric, setMetric] = useState<"KG" | "LBS">("KG");
+  const [splitPlanKeys, setSplitPlanKeys] = useState<Set<string>>(new Set());
+  const [splitPlanner, setSplitPlanner] = useState<{
+    slot: SplitSessionPlanSlot;
+    template: any;
+    hasSavedPlan: boolean;
+  } | null>(null);
+  const [isSplitPlanSaving, setIsSplitPlanSaving] = useState(false);
+  const splitPlanSavingRef = useRef(false);
 
   const [isMenuVisible, setIsMenuVisible] = useState(false);
+  const [creationMenuVisible, setCreationMenuVisible] = useState(false);
   const [selectedTemplate, setSelectedTemplate] = useState<any>(null);
   const [detailTemplate, setDetailTemplate] = useState<any>(null);
   const [nextSessionNotesEnabled, setNextSessionNotesEnabled] =
@@ -235,7 +340,11 @@ export default function TemplatesScreen({ navigation, route }: any) {
 
   const [isSplitModalVisible, setIsSplitModalVisible] = useState(false);
   const [splitCycleLength, setSplitCycleLength] = useState(7);
+  const [splitStartDate, setSplitStartDate] = useState(Date.now());
   const [splitDays, setSplitDays] = useState<SplitDay[]>([]);
+  const [isSplitPauseModalVisible, setIsSplitPauseModalVisible] =
+    useState(false);
+  const [splitPauseResumeDate, setSplitPauseResumeDate] = useState("");
 
   const [isMoveModalVisible, setIsMoveModalVisible] = useState(false);
   const [isBatchSelectVisible, setIsBatchSelectVisible] = useState(false);
@@ -259,6 +368,8 @@ export default function TemplatesScreen({ navigation, route }: any) {
   });
   const [startAlertVisible, setStartAlertVisible] = useState(false);
   const [pendingStartTemplate, setPendingStartTemplate] = useState<any>(null);
+  const [pendingStartSplitSlot, setPendingStartSplitSlot] =
+    useState<SplitSessionPlanSlot | null>(null);
   const [deleteAlertVisible, setDeleteAlertVisible] = useState(false);
   const [deleteFolderAlertVisible, setDeleteFolderAlertVisible] =
     useState(false);
@@ -333,13 +444,22 @@ export default function TemplatesScreen({ navigation, route }: any) {
   const saveActiveSplitFolder = async (folderId: string | null) => {
     if (!uid) return;
 
-    setActiveSplitFolderId(folderId);
-
     if (folderId) {
+      // Switching to a split also cancels a paused block's automatic resumption.
+      const blocks = await loadTrainingBlocks(uid);
+      const next = blocks.map((block) =>
+        block.status === "active" || block.status === "paused"
+          ? { ...block, status: "disabled" as const, updatedAt: Date.now() }
+          : block,
+      );
+      if (next.some((block, index) => block !== blocks[index])) {
+        setTrainingBlocks(await saveTrainingBlocks(next));
+      }
       await AsyncStorage.setItem(`@active_split_folder_${uid}`, folderId);
     } else {
       await AsyncStorage.removeItem(`@active_split_folder_${uid}`);
     }
+    setActiveSplitFolderId(folderId);
 
     try {
       syncSettingsToCloud({ activeSplitFolderId: folderId }).catch((error) =>
@@ -697,14 +817,21 @@ export default function TemplatesScreen({ navigation, route }: any) {
 
   const setFolderAsActiveSplit = async (folder: TemplateFolder | null) => {
     if (!folder) return;
-    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-    await saveActiveSplitFolder(folder.id);
-    setIsFolderOptionsVisible(false);
-    setInfoAlert({
-      visible: true,
-      title: "Active Split Updated",
-      message: `${folder.name} will now be shown on your Home screen.`,
+    const activate = () => runTemplateBlockingAction("Activating split...", async () => {
+      await saveActiveSplitFolder(folder.id);
+      setIsFolderOptionsVisible(false);
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
     });
+    const blocks = await loadTrainingBlocks(uid);
+    const replaced = blocks.find((block) => block.status === "active" || block.status === "paused");
+    if (replaced) {
+      Alert.alert("Switch to Training Split?", `${replaced.name} will be disabled. Its saved plans will be kept.`, [
+        { text: "Cancel", style: "cancel" },
+        { text: "Switch", onPress: activate },
+      ]);
+      return;
+    }
+    await activate();
   };
 
   const disableActiveSplit = async () => {
@@ -719,7 +846,84 @@ export default function TemplatesScreen({ navigation, route }: any) {
     });
   };
 
-  const load = async () => {
+  const openSplitPauseModal = () => {
+    const folder = folders.find((item) => item.id === editingFolderId);
+    if (!folder) return;
+    setSplitPauseResumeDate(
+      folder.resumeDate ? formatSplitDateInput(folder.resumeDate) : "",
+    );
+    setIsFolderOptionsVisible(false);
+    setTimeout(() => setIsSplitPauseModalVisible(true), 250);
+  };
+
+  const saveSplitPauseState = async () => {
+    const folder = folders.find((item) => item.id === editingFolderId);
+    if (!folder) return;
+    const today = startOfLocalDay(Date.now());
+    const requestedDate = splitPauseResumeDate.trim()
+      ? parseSplitDateInput(splitPauseResumeDate)
+      : null;
+    if (
+      splitPauseResumeDate.trim() &&
+      (!requestedDate || requestedDate < today)
+    ) {
+      setInfoAlert({
+        visible: true,
+        title: "Check Resume Date",
+        message: "Choose today or a future date.",
+      });
+      return;
+    }
+
+    if (!folder.pausedAt && requestedDate && requestedDate <= today) {
+      setInfoAlert({
+        visible: true,
+        title: "Check Resume Date",
+        message: "Choose a future date for automatic resumption, or leave the date empty.",
+      });
+      return;
+    }
+
+    const nextFolders = folders.map((item) => {
+      if (item.id !== folder.id) return item;
+      if (!folder.pausedAt) {
+        return normalizeFolder({
+          ...folder,
+          pausedAt: today,
+          pausedDayNumber: getSplitDayNumber(folder),
+          resumeDate: requestedDate,
+          updatedAt: Date.now(),
+        });
+      }
+
+      if (requestedDate && requestedDate > today) {
+        return normalizeFolder({
+          ...folder,
+          resumeDate: requestedDate,
+          updatedAt: Date.now(),
+        });
+      }
+
+      const dayNumber = Math.max(
+        1,
+        Math.min(folder.cycleLength, Number(folder.pausedDayNumber) || 1),
+      );
+      return normalizeFolder({
+        ...folder,
+        startDate: addLocalDays(today, -(dayNumber - 1)),
+        pausedAt: null,
+        pausedDayNumber: null,
+        resumeDate: null,
+        updatedAt: Date.now(),
+      });
+    });
+
+    await saveFolders(nextFolders);
+    setIsSplitPauseModalVisible(false);
+    setSplitPauseResumeDate("");
+  };
+
+  const load = useScreenLoad(async () => {
     if (!uid) {
       setLoading(false);
       return;
@@ -727,6 +931,8 @@ export default function TemplatesScreen({ navigation, route }: any) {
     setLoading(true);
 
     try {
+      const savedMetric = await AsyncStorage.getItem(`@user_metric_${uid}`);
+      setMetric(savedMetric === "LBS" ? "LBS" : "KG");
       const saved = await AsyncStorage.getItem(`@workout_templates_${uid}`);
       setNextSessionNotesEnabled(await readNextSessionNotesEnabled(uid));
       let localTemplates = sanitizeTemplatesForStorage(
@@ -795,6 +1001,8 @@ export default function TemplatesScreen({ navigation, route }: any) {
         setActiveSplitFolderId(savedActiveSplitFolderId);
       } else if (savedActiveSplitFolderId) {
         await saveActiveSplitFolder(null);
+      } else {
+        setActiveSplitFolderId(null);
       }
 
       if (JSON.stringify(normalizedFolders) !== JSON.stringify(localFolders)) {
@@ -813,12 +1021,30 @@ export default function TemplatesScreen({ navigation, route }: any) {
           ? safeJsonParse<any[]>(savedHistory, []).filter((w: any) => w && w.id)
           : [],
       );
+
+      const advanced = await readAdvancedFeaturesEnabled(uid);
+      setAdvancedEnabled(advanced);
+      const storedTrainingBlocks = advanced ? await loadTrainingBlocks(uid) : [];
+      const preparedTrainingBlocks = await prepareTrainingBlocksForToday(
+        storedTrainingBlocks,
+      );
+      setTrainingBlocks(preparedTrainingBlocks);
+      if (
+        savedActiveSplitFolderId &&
+        findCurrentTrainingBlockOccurrence(preparedTrainingBlocks)
+      ) {
+        await AsyncStorage.removeItem(`@active_split_folder_${uid}`);
+        setActiveSplitFolderId(null);
+        syncSettingsToCloud({ activeSplitFolderId: null }).catch((error) =>
+          console.log("Active split cloud sync delayed", error),
+        );
+      }
     } catch (error) {
       console.log("Failed to load templates screen:", error);
     } finally {
       setLoading(false);
     }
-  };
+  });
 
   useEffect(() => {
     const unsubscribe = navigation.addListener("focus", () => {
@@ -829,6 +1055,16 @@ export default function TemplatesScreen({ navigation, route }: any) {
     });
     return unsubscribe;
   }, [navigation, uid]);
+
+  useEffect(() => {
+    if (loading || openedActiveBlockRef.current) return;
+    const activeOccurrence = findCurrentTrainingBlockOccurrence(trainingBlocks);
+    if (!activeOccurrence) return;
+    openedActiveBlockRef.current = true;
+    navigation.navigate("TrainingBlocks", {
+      blockId: activeOccurrence.block.id,
+    });
+  }, [loading, navigation, trainingBlocks]);
 
   useEffect(() => {
     let isMounted = true;
@@ -850,12 +1086,47 @@ export default function TemplatesScreen({ navigation, route }: any) {
     };
   }, [detailTemplate?.id, nextSessionNotesEnabled, uid]);
 
+  useEffect(() => {
+    let isMounted = true;
+
+    const loadSplitPlanIndicators = async () => {
+      if (!uid || !activeFolder || activeFolderId === "All") {
+        if (isMounted) setSplitPlanKeys(new Set());
+        return;
+      }
+
+      const results = await Promise.all(
+        activeFolder.days.map(async (day) => {
+          if (day.type !== "template" || !day.templateId) return null;
+          const slot = {
+            folderId: activeFolder.id,
+            dayNumber: day.dayNumber,
+            templateId: String(day.templateId),
+          };
+          const plan = await readNextSplitSessionPlan(uid, slot);
+          return plan ? `${slot.folderId}:${slot.dayNumber}` : null;
+        }),
+      );
+      if (isMounted) {
+        setSplitPlanKeys(new Set(results.filter(Boolean) as string[]));
+      }
+    };
+
+    loadSplitPlanIndicators();
+    return () => {
+      isMounted = false;
+    };
+  }, [activeFolder, activeFolderId, uid]);
+
   const exitManageMode = () => {
     setIsManageMode(false);
     setSelectedTemplateIds([]);
   };
 
-  const handleTemplatePress = async (template: any) => {
+  const handleTemplatePress = async (
+    template: any,
+    splitSlot: SplitSessionPlanSlot | null = null,
+  ) => {
     if (isManageMode) {
       toggleTemplateSelection(template.id);
       return;
@@ -871,7 +1142,103 @@ export default function TemplatesScreen({ navigation, route }: any) {
       });
     } else {
       setPendingStartTemplate(template);
+      setPendingStartSplitSlot(splitSlot);
       setStartAlertVisible(true);
+    }
+  };
+
+  const openSplitPlanner = async (
+    folder: TemplateFolder,
+    day: SplitDay,
+    template: any,
+  ) => {
+    if (!uid || !day.templateId || !template) return;
+    const slot = {
+      folderId: folder.id,
+      dayNumber: day.dayNumber,
+      templateId: String(day.templateId),
+    };
+    const savedPlan = await readNextSplitSessionPlan(uid, slot);
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    setSplitPlanner({
+      slot,
+      template: applyNextSplitSessionPlan(template, savedPlan),
+      hasSavedPlan: !!savedPlan,
+    });
+  };
+
+  const updateSplitPlannerSet = (
+    exerciseIndex: number,
+    setIndex: number,
+    field: "plannedWeight" | "plannedReps" | "targetRpe",
+    value: string,
+  ) => {
+    setSplitPlanner((current) => {
+      if (!current) return current;
+      const next = JSON.parse(JSON.stringify(current));
+      const set = next.template?.exercises?.[exerciseIndex]?.sets?.[setIndex];
+      if (!set) return current;
+      set[field] = value || undefined;
+      return next;
+    });
+  };
+
+  const saveSplitPlanner = async () => {
+    if (!uid || !splitPlanner || splitPlanSavingRef.current) return;
+    splitPlanSavingRef.current = true;
+    setIsSplitPlanSaving(true);
+    try {
+      const saved = await saveNextSplitSessionPlan(
+        uid,
+        splitPlanner.slot,
+        splitPlanner.template,
+      );
+      const key = `${splitPlanner.slot.folderId}:${splitPlanner.slot.dayNumber}`;
+      setSplitPlanKeys((current) => {
+        const next = new Set(current);
+        if (saved) next.add(key);
+        else next.delete(key);
+        return next;
+      });
+      setSplitPlanner(null);
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+    } catch (error) {
+      console.log("Unable to save next split session plan", error);
+      setInfoAlert({
+        visible: true,
+        title: "Plan Not Saved",
+        message: "IronVault could not save this session plan. Please try again.",
+      });
+    } finally {
+      splitPlanSavingRef.current = false;
+      setIsSplitPlanSaving(false);
+    }
+  };
+
+  const clearSplitPlanner = async () => {
+    if (!uid || !splitPlanner || splitPlanSavingRef.current) return;
+    splitPlanSavingRef.current = true;
+    setIsSplitPlanSaving(true);
+    try {
+      await clearNextSplitSessionPlan(uid, splitPlanner.slot);
+      const key = `${splitPlanner.slot.folderId}:${splitPlanner.slot.dayNumber}`;
+      setSplitPlanKeys((current) => {
+        const next = new Set(current);
+        next.delete(key);
+        return next;
+      });
+      setSplitPlanner(null);
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+    } catch (error) {
+      console.log("Unable to clear next split session plan", error);
+      setInfoAlert({
+        visible: true,
+        title: "Plan Not Cleared",
+        message: "IronVault could not clear this session plan. Please try again.",
+      });
+    } finally {
+      splitPlanSavingRef.current = false;
+      setIsSplitPlanSaving(false);
     }
   };
 
@@ -1448,6 +1815,7 @@ export default function TemplatesScreen({ navigation, route }: any) {
     const normalized = normalizeFolder(folder);
     setEditingFolderId(normalized.id);
     setSplitCycleLength(normalized.cycleLength);
+    setSplitStartDate(normalized.startDate || Date.now());
     setSplitDays(normalized.days);
     setIsFolderOptionsVisible(false);
     setTimeout(
@@ -1475,23 +1843,12 @@ export default function TemplatesScreen({ navigation, route }: any) {
     );
   };
 
-  const resetSplitStartDateToToday = async () => {
-    if (!editingFolderId) return;
-    Haptics.selectionAsync();
-    const today = startOfLocalDay(Date.now());
-    const nextFolders = folders.map((folder) => {
-      if (folder.id !== editingFolderId) return folder;
-      return normalizeFolder({
-        ...folder,
-        startDate: today,
-        updatedAt: Date.now(),
-      });
-    });
-    await saveFolders(nextFolders);
-  };
-
   const saveSplitSchedule = async () => {
     if (!editingFolderId) return;
+    if (!Number.isFinite(splitStartDate) || splitStartDate > Date.now()) {
+      Alert.alert("Check Start Date", "Choose today or a past date.");
+      return;
+    }
     const folderIndex = folders.findIndex(
       (folder) => folder.id === editingFolderId,
     );
@@ -1501,6 +1858,7 @@ export default function TemplatesScreen({ navigation, route }: any) {
     const nextFolder = normalizeFolder({
       ...folder,
       cycleLength: splitCycleLength,
+      startDate: startOfLocalDay(splitStartDate),
       days: normalizeSplitDays(splitDays, splitCycleLength, folder.templateIds),
       updatedAt: Date.now(),
     });
@@ -1508,6 +1866,27 @@ export default function TemplatesScreen({ navigation, route }: any) {
     const nextFolders = [...folders];
     nextFolders[folderIndex] = nextFolder;
     await saveFolders(nextFolders);
+    if (uid) {
+      await Promise.all(
+        folder.days.map(async (previousDay) => {
+          if (previousDay.type !== "template" || !previousDay.templateId) return;
+          const nextDay = nextFolder.days.find(
+            (candidate) => candidate.dayNumber === previousDay.dayNumber,
+          );
+          if (
+            nextDay?.type === "template" &&
+            nextDay.templateId === previousDay.templateId
+          ) {
+            return;
+          }
+          await clearNextSplitSessionPlan(uid, {
+            folderId: folder.id,
+            dayNumber: previousDay.dayNumber,
+            templateId: String(previousDay.templateId),
+          });
+        }),
+      );
+    }
     setIsSplitModalVisible(false);
   };
 
@@ -1573,6 +1952,24 @@ export default function TemplatesScreen({ navigation, route }: any) {
     Promise.resolve()
       .then(async () => {
         await markConfigItemsDeletedLocally("templates", deletedTemplates, uid);
+        await Promise.all(
+          folders.flatMap((folder) =>
+            folder.days
+              .filter(
+                (day) =>
+                  day.type === "template" &&
+                  day.templateId &&
+                  idSet.has(day.templateId),
+              )
+              .map((day) =>
+                clearNextSplitSessionPlan(uid, {
+                  folderId: folder.id,
+                  dayNumber: day.dayNumber,
+                  templateId: String(day.templateId),
+                }),
+              ),
+          ),
+        );
         await saveTemplates(updatedTemplates);
         await saveFolders(updatedFolders);
       })
@@ -1609,6 +2006,17 @@ export default function TemplatesScreen({ navigation, route }: any) {
       .then(async () => {
         if (uid && folderToDelete) {
           await markConfigItemsDeletedLocally("folders", [folderToDelete], uid);
+          await Promise.all(
+            folderToDelete.days
+              .filter((day) => day.type === "template" && day.templateId)
+              .map((day) =>
+                clearNextSplitSessionPlan(uid, {
+                  folderId: folderToDelete.id,
+                  dayNumber: day.dayNumber,
+                  templateId: String(day.templateId),
+                }),
+              ),
+          );
         }
         await saveFolders(normalizedFolders);
         if (shouldClearActiveSplit) {
@@ -1673,8 +2081,20 @@ export default function TemplatesScreen({ navigation, route }: any) {
                 {activeFolder.name}
               </Text>
               {activeFolder.id === activeSplitFolderId && (
-                <View style={localStyles.activeSplitBadge}>
-                  <Text style={localStyles.activeSplitBadgeText}>ACTIVE</Text>
+                <View
+                  style={[
+                    localStyles.activeSplitBadge,
+                    !!activeFolder.pausedAt && localStyles.pausedSplitBadge,
+                  ]}
+                >
+                  <Text
+                    style={[
+                      localStyles.activeSplitBadgeText,
+                      !!activeFolder.pausedAt && localStyles.pausedSplitBadgeText,
+                    ]}
+                  >
+                    {activeFolder.pausedAt ? "PAUSED" : "ACTIVE"}
+                  </Text>
                 </View>
               )}
             </View>
@@ -1722,33 +2142,70 @@ export default function TemplatesScreen({ navigation, route }: any) {
           {activeFolder.days.map((day) => {
             const template = getTemplateById(day.templateId);
             const isRest = day.type === "rest" || !template;
+            const planKey = `${activeFolder.id}:${day.dayNumber}`;
+              const hasPlan = advancedEnabled && splitPlanKeys.has(planKey);
             return (
-              <TouchableOpacity
+              <View
                 key={`${activeFolder.id}-${day.dayNumber}`}
-                activeOpacity={isRest ? 1 : 0.82}
                 style={[
                   localStyles.splitTimelineChip,
                   isRest
                     ? localStyles.splitTimelineChipRest
                     : localStyles.splitTimelineChipTraining,
                 ]}
-                onPress={() => {
-                  if (!isRest) handleTemplatePress(template);
-                }}
               >
-                <Text style={localStyles.splitTimelineDay}>
-                  D{day.dayNumber}
-                </Text>
-                <Text
-                  style={[
-                    localStyles.splitTimelineName,
-                    isRest && localStyles.splitTimelineRestName,
-                  ]}
-                  numberOfLines={1}
+                <TouchableOpacity
+                  activeOpacity={isRest ? 1 : 0.82}
+                  style={localStyles.splitTimelineMain}
+                  onPress={() => {
+                    if (!isRest) {
+                      handleTemplatePress(template, {
+                        folderId: activeFolder.id,
+                        dayNumber: day.dayNumber,
+                        templateId: String(day.templateId),
+                      });
+                    }
+                  }}
                 >
-                  {isRest ? "Rest" : template.name}
-                </Text>
-              </TouchableOpacity>
+                  <View style={localStyles.splitTimelineTopRow}>
+                    <Text style={localStyles.splitTimelineDay}>
+                      D{day.dayNumber}
+                    </Text>
+                    {hasPlan && (
+                      <View style={localStyles.splitTimelinePlannedBadge}>
+                        <Text style={localStyles.splitTimelinePlannedText}>
+                          PLANNED
+                        </Text>
+                      </View>
+                    )}
+                  </View>
+                  <Text
+                    style={[
+                      localStyles.splitTimelineName,
+                      isRest && localStyles.splitTimelineRestName,
+                    ]}
+                    numberOfLines={1}
+                  >
+                    {isRest ? "Rest" : template.name}
+                  </Text>
+                </TouchableOpacity>
+                {!isRest && advancedEnabled && (
+                  <TouchableOpacity
+                    style={[
+                      localStyles.splitTimelinePlanButton,
+                      hasPlan && localStyles.splitTimelinePlanButtonActive,
+                    ]}
+                    onPress={() => openSplitPlanner(activeFolder, day, template)}
+                    accessibilityLabel={`Plan D${day.dayNumber} next session`}
+                  >
+                    <Ionicons
+                      name="options-outline"
+                      size={16}
+                      color={hasPlan ? "#000" : "#32D74B"}
+                    />
+                  </TouchableOpacity>
+                )}
+              </View>
             );
           })}
         </ScrollView>
@@ -1771,19 +2228,43 @@ export default function TemplatesScreen({ navigation, route }: any) {
         title="Start Workout"
         message={`Starting: ${pendingStartTemplate?.name}?`}
         buttons={[
-          { text: "Cancel", style: "cancel" },
+          {
+            text: "Cancel",
+            style: "cancel",
+            onPress: () => {
+              setStartAlertVisible(false);
+              setPendingStartTemplate(null);
+              setPendingStartSplitSlot(null);
+            },
+          },
           {
             text: "Start",
             onPress: async () => {
-              if (uid)
+              if (uid) {
                 await AsyncStorage.setItem(`@last_search_filter_${uid}`, "All");
+              }
+              const prepared = pendingStartSplitSlot
+                ? await prepareTemplateWithNextSplitSessionPlan(
+                    uid,
+                    pendingStartSplitSlot,
+                    pendingStartTemplate,
+                  )
+                : { template: pendingStartTemplate, context: null };
+              setStartAlertVisible(false);
+              setPendingStartTemplate(null);
+              setPendingStartSplitSlot(null);
               navigation.navigate("Workout", {
-                templateData: pendingStartTemplate,
+                templateData: prepared.template,
+                splitSessionPlanContext: prepared.context,
               });
             },
           },
         ]}
-        onClose={() => setStartAlertVisible(false)}
+        onClose={() => {
+          setStartAlertVisible(false);
+          setPendingStartTemplate(null);
+          setPendingStartSplitSlot(null);
+        }}
       />
 
       <CustomAlert
@@ -2165,6 +2646,160 @@ export default function TemplatesScreen({ navigation, route }: any) {
         </View>
       </Modal>
 
+      <Modal
+        visible={!!splitPlanner}
+        animationType="slide"
+        presentationStyle="pageSheet"
+      >
+        <SafeAreaView style={localStyles.planModalScreen} edges={["top", "bottom"]}>
+          <KeyboardAvoidingView
+            style={{ flex: 1 }}
+            behavior={Platform.OS === "ios" ? "padding" : undefined}
+          >
+            <View style={localStyles.planModalHeader}>
+              <TouchableOpacity
+                style={localStyles.planHeaderAction}
+                onPress={() => setSplitPlanner(null)}
+                disabled={isSplitPlanSaving}
+              >
+                <Text style={localStyles.planCancelText}>Cancel</Text>
+              </TouchableOpacity>
+              <View style={localStyles.planHeaderTitleWrap}>
+                <Text style={localStyles.planModalTitle} numberOfLines={1}>
+                  Plan D{splitPlanner?.slot.dayNumber || ""}
+                </Text>
+                <Text style={localStyles.planModalSubtitle}>Next session only</Text>
+              </View>
+              <TouchableOpacity
+                style={localStyles.planHeaderAction}
+                onPress={saveSplitPlanner}
+                disabled={isSplitPlanSaving}
+              >
+                <Text style={localStyles.planSaveText}>
+                  {isSplitPlanSaving ? "Saving" : "Save"}
+                </Text>
+              </TouchableOpacity>
+            </View>
+
+            <ScrollView
+              keyboardShouldPersistTaps="handled"
+              contentContainerStyle={localStyles.planModalContent}
+            >
+              <Text style={localStyles.planHelpText}>
+                Fill only what you want planned. Blank weight fields use historical prefill, while blank reps and target RPE stay as placeholders.
+              </Text>
+              {(splitPlanner?.template?.exercises || []).map(
+                (exercise: any, exerciseIndex: number) => {
+                  let workingNumber = 0;
+                  return (
+                    <View
+                      key={exercise.id || exerciseIndex}
+                      style={localStyles.planExercise}
+                    >
+                      <Text style={localStyles.planExerciseName} numberOfLines={2}>
+                        {formatExerciseDisplayName(exercise)}
+                      </Text>
+                      <View style={localStyles.planHeaderRow}>
+                        <Text style={planningStyles.planSetHeader}>SET</Text>
+                        <Text style={localStyles.planColumnHeader}>WEIGHT ({metric})</Text>
+                        <Text style={localStyles.planColumnHeader}>REPS</Text>
+                        <Text style={localStyles.planColumnHeader}>TARGET RPE</Text>
+                      </View>
+                      {(exercise.sets || []).map((set: any, setIndex: number) => {
+                        if (set.isWarmup) return null;
+                        workingNumber += 1;
+                        return (
+                          <View
+                            key={`${exerciseIndex}-${setIndex}`}
+                            style={localStyles.planSetRow}
+                          >
+                            <Text style={localStyles.planSetNumber}>{workingNumber}</Text>
+                            <TextInput
+                              style={localStyles.planInput}
+                              value={set.plannedWeight || ""}
+                              onChangeText={(value) =>
+                                updateSplitPlannerSet(
+                                  exerciseIndex,
+                                  setIndex,
+                                  "plannedWeight",
+                                  sanitizeSetWeightInput(
+                                    value,
+                                    set.plannedWeight || "",
+                                  ),
+                                )
+                              }
+                              placeholder="History"
+                              placeholderTextColor="#555"
+                              keyboardType={
+                                Platform.OS === "ios" ? "decimal-pad" : "numeric"
+                              }
+                              maxLength={7}
+                            />
+                            <TextInput
+                              style={localStyles.planInput}
+                              value={set.plannedReps || ""}
+                              onChangeText={(value) =>
+                                updateSplitPlannerSet(
+                                  exerciseIndex,
+                                  setIndex,
+                                  "plannedReps",
+                                  sanitizeRepsInput(value),
+                                )
+                              }
+                              placeholder="History"
+                              placeholderTextColor="#555"
+                              keyboardType="number-pad"
+                              maxLength={2}
+                            />
+                            <TextInput
+                              style={localStyles.planInput}
+                              value={set.targetRpe || ""}
+                              onChangeText={(value) =>
+                                updateSplitPlannerSet(
+                                  exerciseIndex,
+                                  setIndex,
+                                  "targetRpe",
+                                  sanitizeRpeInput(value, set.targetRpe || ""),
+                                )
+                              }
+                              onBlur={() =>
+                                updateSplitPlannerSet(
+                                  exerciseIndex,
+                                  setIndex,
+                                  "targetRpe",
+                                  formatRpeValue(set.targetRpe),
+                                )
+                              }
+                              placeholder="—"
+                              placeholderTextColor="#555"
+                              keyboardType={
+                                Platform.OS === "ios" ? "decimal-pad" : "numeric"
+                              }
+                              maxLength={4}
+                            />
+                          </View>
+                        );
+                      })}
+                    </View>
+                  );
+                },
+              )}
+
+              {splitPlanner?.hasSavedPlan && (
+                <TouchableOpacity
+                  style={localStyles.clearPlanButton}
+                  onPress={clearSplitPlanner}
+                  disabled={isSplitPlanSaving}
+                >
+                  <Ionicons name="trash-outline" size={18} color="#FF453A" />
+                  <Text style={localStyles.clearPlanText}>Clear Planned Values</Text>
+                </TouchableOpacity>
+              )}
+            </ScrollView>
+          </KeyboardAvoidingView>
+        </SafeAreaView>
+      </Modal>
+
       <Modal visible={isFolderOptionsVisible} transparent animationType="fade">
         <TouchableOpacity
           style={styles.modalOverlay}
@@ -2208,6 +2843,17 @@ export default function TemplatesScreen({ navigation, route }: any) {
               </Text>
             </TouchableOpacity>
             <TouchableOpacity
+              style={styles.actionMenuBtn}
+              onPress={openSplitPauseModal}
+            >
+              <Text style={styles.actionMenuBtnText}>
+                {folders.find((folder) => folder.id === editingFolderId)
+                  ?.pausedAt
+                  ? "Resume Split"
+                  : "Pause Split"}
+              </Text>
+            </TouchableOpacity>
+            <TouchableOpacity
               style={[styles.actionMenuBtn, styles.actionMenuBtnDestructive]}
               onPress={() => {
                 setIsFolderOptionsVisible(false);
@@ -2224,6 +2870,66 @@ export default function TemplatesScreen({ navigation, route }: any) {
             </TouchableOpacity>
           </View>
         </TouchableOpacity>
+      </Modal>
+
+      <Modal
+        visible={isSplitPauseModalVisible}
+        transparent
+        animationType="fade"
+      >
+        <KeyboardAvoidingView
+          behavior={Platform.OS === "ios" ? "padding" : "height"}
+          style={styles.modalOverlay}
+        >
+          <View style={localStyles.splitPauseModal}>
+            <Text style={styles.modalTitle}>
+              {folders.find((folder) => folder.id === editingFolderId)
+                ?.pausedAt
+                ? "Resume Split"
+                : "Pause Split"}
+            </Text>
+            <Text style={localStyles.splitPauseMessage}>
+              {folders.find((folder) => folder.id === editingFolderId)
+                ?.pausedAt
+                ? "Leave the date empty to resume today, or choose a future date. The split continues from the same day."
+                : "The split will stay on its current day. Add an optional future date for automatic resumption."}
+            </Text>
+            <NativeDateTimeField label="Split resumption date" active={isSplitPauseModalVisible} optional
+              disabled={isTemplatesBlocking}
+              value={splitPauseResumeDate ? new Date(parseSplitDateInput(splitPauseResumeDate) || Date.now()) : null}
+              onChange={date => setSplitPauseResumeDate(date ? formatSplitDateInput(date.getTime()) : "")}
+              emptyLabel="Set resumption date"
+              minimumDate={localDayDate(Date.now(), folders.find(folder => folder.id === editingFolderId)?.pausedAt ? 0 : 1)} />
+            <View style={styles.modalButtonRow}>
+              <TouchableOpacity
+                onPress={() => setIsSplitPauseModalVisible(false)}
+              >
+                <Text style={styles.modalActionText}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                disabled={isTemplatesBlocking}
+                onPress={() =>
+                  runTemplateBlockingAction(
+                    folders.find((folder) => folder.id === editingFolderId)
+                      ?.pausedAt
+                      ? "Resuming split..."
+                      : "Pausing split...",
+                    saveSplitPauseState,
+                  )
+                }
+              >
+                <Text
+                  style={[
+                    styles.modalActionText,
+                    { color: "#32D74B", fontWeight: "900" },
+                  ]}
+                >
+                  Save
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </KeyboardAvoidingView>
       </Modal>
 
       <Modal visible={isFolderModalVisible} transparent animationType="fade">
@@ -2355,8 +3061,10 @@ export default function TemplatesScreen({ navigation, route }: any) {
                         await saveFolders([...folders, newFolder]);
                         setActiveFolderId(newFolder.id);
                         if (
-                          folders.length === 0 ||
-                          finalName.trim().toLowerCase() === "current split"
+                          (folders.length === 0 ||
+                          finalName.trim().toLowerCase() === "current split") &&
+                          !(await loadTrainingBlocks(uid)).some((block) =>
+                            block.status === "active" || block.status === "paused")
                         ) {
                           await saveActiveSplitFolder(newFolder.id);
                         }
@@ -2444,21 +3152,18 @@ export default function TemplatesScreen({ navigation, route }: any) {
                   <Text style={localStyles.splitStartLabel}>
                     Cycle start date
                   </Text>
-                  <Text style={localStyles.splitStartValue}>
-                    {formatSplitStartDate(
-                      folders.find((f) => f.id === editingFolderId)?.startDate,
-                    )}
-                  </Text>
+                  <NativeDateTimeField
+                    label="Cycle start date"
+                    active={isSplitModalVisible}
+                    value={new Date(splitStartDate)}
+                    maximumDate={localDayDate()}
+                    onChange={(date) => { if (date) setSplitStartDate(date.getTime()); }}
+                  />
                 </View>
                 <TouchableOpacity
                   style={localStyles.splitStartButton}
                   disabled={isTemplatesBlocking}
-                  onPress={() =>
-                    runTemplateBlockingAction(
-                      "Saving start date...",
-                      resetSplitStartDateToToday,
-                    )
-                  }
+                  onPress={() => setSplitStartDate(startOfLocalDay(Date.now()))}
                 >
                   <Text style={localStyles.splitStartButtonText}>
                     Set Today
@@ -3058,13 +3763,58 @@ export default function TemplatesScreen({ navigation, route }: any) {
                 <Text style={localStyles.manageText}>Cancel</Text>
               </TouchableOpacity>
             ) : (
-              <View style={styles.headerSideBtn} />
+              <TouchableOpacity
+                style={[styles.headerSideBtn, { minWidth: 44, minHeight: 44, alignItems: "center", justifyContent: "center" }]}
+                accessibilityRole="button"
+                accessibilityLabel="Create template or training block"
+                accessibilityState={{ expanded: creationMenuVisible }}
+                onPress={() => setCreationMenuVisible(value => !value)}
+              >
+                <Ionicons name={creationMenuVisible ? "close" : "add"} size={26} color="#32D74B" />
+              </TouchableOpacity>
             )}
           </View>
         </View>
       </SafeAreaView>
 
-      <View style={localStyles.searchWrap}>
+      {creationMenuVisible && !isManageMode && (
+        <View style={localStyles.creationMenu}>
+          <TouchableOpacity style={localStyles.creationAction} accessibilityRole="button"
+            onPress={() => {
+              setCreationMenuVisible(false);
+              createTemplateInFolder(activeFolderId === "All" ? null : activeFolderId);
+            }}>
+            <Ionicons name="document-text-outline" size={21} color="#32D74B" />
+            <Text style={localStyles.creationActionText}>Create Template</Text>
+            <Ionicons name="chevron-forward" size={18} color="#8E8E93" />
+          </TouchableOpacity>
+          {activeFolderId !== "All" && !loading && <TouchableOpacity
+            style={localStyles.creationAction}
+            accessibilityRole="button"
+            onPress={() => {
+              const currentFolder = folders.find(folder => folder.id === activeFolderId);
+              if (!currentFolder) return;
+              setCreationMenuVisible(false);
+              setBatchSelectIds(currentFolder.templateIds || []);
+              setIsBatchSelectVisible(true);
+            }}>
+            <Ionicons name="folder-open-outline" size={21} color="#32D74B" />
+            <Text style={localStyles.creationActionText}>Add Templates to Folder</Text>
+            <Ionicons name="chevron-forward" size={18} color="#8E8E93" />
+          </TouchableOpacity>}
+          {advancedEnabled && <TouchableOpacity style={localStyles.creationAction} accessibilityRole="button"
+            onPress={() => {
+              setCreationMenuVisible(false);
+              navigation.navigate("TrainingBlocks", { create: true });
+            }}>
+            <Ionicons name="calendar-outline" size={21} color="#32D74B" />
+            <Text style={localStyles.creationActionText}>Create Training Block</Text>
+            <Ionicons name="chevron-forward" size={18} color="#8E8E93" />
+          </TouchableOpacity>}
+        </View>
+      )}
+
+      <View style={[localStyles.searchWrap, creationMenuVisible && !isManageMode && { marginTop: 0 }]}>
         <Ionicons
           name="search"
           size={20}
@@ -3108,6 +3858,25 @@ export default function TemplatesScreen({ navigation, route }: any) {
               All
             </Text>
           </TouchableOpacity>
+
+          {!isManageMode && advancedEnabled && (
+            <TouchableOpacity
+              style={localStyles.trainingBlockChip}
+              accessibilityRole="button"
+              accessibilityLabel="Open training blocks"
+              onPress={() => navigation.navigate("TrainingBlocks")}
+            >
+              <Ionicons
+                name="calendar-outline"
+                size={15}
+                color="#0A84FF"
+                style={{ marginRight: 5 }}
+              />
+              <Text numberOfLines={1} style={localStyles.trainingBlockChipText}>
+                Blocks
+              </Text>
+            </TouchableOpacity>
+          )}
 
           {folders.map((f) => (
             <TouchableOpacity
@@ -3220,33 +3989,6 @@ export default function TemplatesScreen({ navigation, route }: any) {
                   </TouchableOpacity>
                 </View>
               </View>
-            )}
-
-            {!isManageMode && (
-              <TouchableOpacity
-                style={localStyles.createCard}
-                activeOpacity={0.82}
-                onPress={() =>
-                  createTemplateInFolder(
-                    activeFolderId === "All" ? null : activeFolderId,
-                  )
-                }
-              >
-                <View style={localStyles.createIcon}>
-                  <Ionicons name="add" size={24} color="#32D74B" />
-                </View>
-                <View style={{ flex: 1 }}>
-                  <Text style={localStyles.createKicker}>TEMPLATE</Text>
-                  <Text style={localStyles.createTitle}>
-                    Create New Template
-                  </Text>
-                  <Text style={localStyles.createSub}>
-                    {activeFolderId === "All"
-                      ? "Optional: build a reusable workout structure"
-                      : `Saved into ${activeFolder?.name || "this folder"} and your template library`}
-                  </Text>
-                </View>
-              </TouchableOpacity>
             )}
 
             {renderAllFolderOverview()}
@@ -3400,37 +4142,6 @@ export default function TemplatesScreen({ navigation, route }: any) {
             </View>
           )
         }
-        ListFooterComponent={
-          <View>
-            {activeFolderId !== "All" &&
-            !loading &&
-            !isManageMode &&
-            !isSelectedFolderEmpty ? (
-              <TouchableOpacity
-                style={localStyles.folderAddTemplatesButton}
-                onPress={() => {
-                  const currentFolder = folders.find(
-                    (f) => f.id === activeFolderId,
-                  );
-                  setBatchSelectIds(
-                    currentFolder ? currentFolder.templateIds : [],
-                  );
-                  setIsBatchSelectVisible(true);
-                }}
-              >
-                <Ionicons
-                  name="folder-open-outline"
-                  size={17}
-                  color="#32D74B"
-                  style={{ marginRight: 8 }}
-                />
-                <Text style={localStyles.folderAddTemplatesText}>
-                  Add Templates to Folder
-                </Text>
-              </TouchableOpacity>
-            ) : null}
-          </View>
-        }
       />
 
       <UndoToast
@@ -3529,6 +4240,31 @@ const localStyles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
+  creationMenu: {
+    paddingHorizontal: 20,
+    paddingVertical: 16,
+    gap: 8,
+  },
+  creationAction: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+    minHeight: 48,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    backgroundColor: "#1C1C1E",
+    borderWidth: 1,
+    borderColor: "#2C2C2E",
+    borderRadius: 8,
+  },
+  creationActionText: {
+    flex: 1,
+    minWidth: 0,
+    color: "#FFF",
+    fontSize: 15,
+    lineHeight: 20,
+    fontWeight: "700",
+  },
   searchWrap: {
     flexDirection: "row",
     alignItems: "center",
@@ -3575,6 +4311,22 @@ const localStyles = StyleSheet.create({
     marginRight: 10,
   },
   newFolderChipText: { color: "#32D74B", fontSize: 14, fontWeight: "900" },
+  trainingBlockChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    borderRadius: 999,
+    backgroundColor: "rgba(10, 132, 255, 0.1)",
+    borderWidth: 1,
+    borderColor: "rgba(10, 132, 255, 0.32)",
+    marginRight: 10,
+  },
+  trainingBlockChipText: {
+    color: "#0A84FF",
+    fontSize: 14,
+    fontWeight: "900",
+  },
   importTemplateChip: {
     flexDirection: "row",
     alignItems: "center",
@@ -3704,6 +4456,13 @@ const localStyles = StyleSheet.create({
     fontSize: 10,
     fontWeight: "900",
     letterSpacing: 0.5,
+  },
+  pausedSplitBadge: {
+    backgroundColor: "rgba(255, 159, 10, 0.12)",
+    borderColor: "rgba(255, 159, 10, 0.35)",
+  },
+  pausedSplitBadgeText: {
+    color: "#FF9F0A",
   },
   splitSubCompact: {
     color: "#8E8E93",
@@ -3850,13 +4609,12 @@ const localStyles = StyleSheet.create({
   },
   splitTimelineContent: { paddingRight: 2 },
   splitTimelineChip: {
-    width: 96,
-    minHeight: 62,
+    width: 126,
+    minHeight: 74,
     borderRadius: 16,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
     marginRight: 10,
     borderWidth: 1,
+    overflow: "hidden",
   },
   splitTimelineChipRest: {
     backgroundColor: "#111112",
@@ -3866,14 +4624,61 @@ const localStyles = StyleSheet.create({
     backgroundColor: "rgba(50, 215, 75, 0.1)",
     borderColor: "rgba(50, 215, 75, 0.28)",
   },
+  splitTimelineMain: {
+    flex: 1,
+    minHeight: 72,
+    paddingHorizontal: 11,
+    paddingVertical: 10,
+    justifyContent: "center",
+  },
+  splitTimelineTopRow: {
+    minHeight: 20,
+    paddingRight: 28,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+  },
   splitTimelineDay: {
     color: "#32D74B",
     fontSize: 12,
     fontWeight: "900",
-    marginBottom: 8,
   },
-  splitTimelineName: { color: "#FFF", fontSize: 14, fontWeight: "900" },
+  splitTimelineName: {
+    color: "#FFF",
+    fontSize: 13,
+    fontWeight: "900",
+    marginTop: 7,
+    paddingRight: 24,
+  },
   splitTimelineRestName: { color: "#8E8E93" },
+  splitTimelinePlannedBadge: {
+    borderRadius: 6,
+    backgroundColor: "rgba(50, 215, 75, 0.18)",
+    paddingHorizontal: 5,
+    paddingVertical: 2,
+  },
+  splitTimelinePlannedText: {
+    color: "#32D74B",
+    fontSize: 7,
+    fontWeight: "900",
+  },
+  splitTimelinePlanButton: {
+    position: "absolute",
+    top: 7,
+    right: 7,
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "#111113",
+    borderWidth: 1,
+    borderColor: "rgba(50, 215, 75, 0.28)",
+  },
+  splitTimelinePlanButtonActive: {
+    backgroundColor: "#32D74B",
+    borderColor: "#32D74B",
+  },
   splitCard: {
     backgroundColor: "#1C1C1E",
     borderWidth: 1,
@@ -3990,6 +4795,32 @@ const localStyles = StyleSheet.create({
     borderRadius: 24,
     padding: 16,
     marginBottom: 14,
+  },
+  trainingBlockCard: {
+    flexDirection: "row",
+    alignItems: "center",
+    backgroundColor: "rgba(10, 132, 255, 0.08)",
+    borderWidth: 1,
+    borderColor: "rgba(10, 132, 255, 0.28)",
+    borderRadius: 24,
+    padding: 16,
+    marginBottom: 14,
+  },
+  trainingBlockIcon: {
+    width: 50,
+    height: 50,
+    borderRadius: 25,
+    backgroundColor: "rgba(10, 132, 255, 0.14)",
+    alignItems: "center",
+    justifyContent: "center",
+    marginRight: 14,
+  },
+  trainingBlockKicker: {
+    color: "#0A84FF",
+    fontSize: 12,
+    fontWeight: "900",
+    letterSpacing: 1,
+    marginBottom: 4,
   },
   createIcon: {
     width: 50,
@@ -4248,44 +5079,14 @@ const localStyles = StyleSheet.create({
     borderColor: "#2C2C2E",
     marginBottom: 14,
   },
-  splitEditDayCard: {
-    backgroundColor: "#1C1C1E",
-    borderRadius: 20,
-    padding: 14,
-    borderWidth: 1,
-    borderColor: "#2C2C2E",
-    marginBottom: 12,
-  },
-  splitEditDayHeader: {
-    flexDirection: "row",
-    alignItems: "center",
-    marginBottom: 12,
-  },
-  splitEditDayNumber: {
-    color: "#32D74B",
-    fontSize: 14,
-    fontWeight: "900",
-    width: 42,
-  },
-  splitEditDayCurrent: {
-    color: "#FFF",
-    fontSize: 17,
-    fontWeight: "900",
-    flex: 1,
-  },
-  assignmentChip: {
-    flexDirection: "row",
-    alignItems: "center",
-    backgroundColor: "#2C2C2E",
-    borderRadius: 999,
-    paddingHorizontal: 13,
-    paddingVertical: 9,
-    marginRight: 8,
-    maxWidth: 180,
-  },
-  assignmentChipActive: { backgroundColor: "#FFF" },
-  assignmentChipText: { color: "#D1D1D6", fontSize: 13, fontWeight: "900" },
-  assignmentChipTextActive: { color: "#000" },
+  splitEditDayCard: planningStyles.splitEditDayCard,
+  splitEditDayHeader: planningStyles.splitEditDayHeader,
+  splitEditDayNumber: planningStyles.splitEditDayNumber,
+  splitEditDayCurrent: planningStyles.splitEditDayCurrent,
+  assignmentChip: planningStyles.assignmentChip,
+  assignmentChipActive: planningStyles.assignmentChipActive,
+  assignmentChipText: planningStyles.assignmentChipText,
+  assignmentChipTextActive: planningStyles.assignmentChipTextActive,
   manageBottomBar: {
     position: "absolute",
     left: 0,
@@ -4539,6 +5340,58 @@ const localStyles = StyleSheet.create({
     fontSize: 16,
     fontWeight: "900",
   },
+  planModalScreen: { flex: 1, backgroundColor: "#000" },
+  planModalHeader: {
+    minHeight: 68,
+    paddingHorizontal: 14,
+    borderBottomWidth: 1,
+    borderBottomColor: "#2C2C2E",
+    flexDirection: "row",
+    alignItems: "center",
+  },
+  planHeaderAction: {
+    width: 70,
+    minHeight: 44,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  planHeaderTitleWrap: { flex: 1, minWidth: 0, alignItems: "center" },
+  planModalTitle: { color: "#FFF", fontSize: 17, fontWeight: "900" },
+  planModalSubtitle: {
+    color: "#8E8E93",
+    fontSize: 10,
+    fontWeight: "800",
+    marginTop: 2,
+  },
+  planCancelText: { color: "#F2F2F7", fontSize: 14, fontWeight: "800" },
+  planSaveText: { color: "#32D74B", fontSize: 14, fontWeight: "900" },
+  planModalContent: { padding: 18, paddingBottom: 44 },
+  planHelpText: {
+    color: "#8E8E93",
+    fontSize: 12,
+    lineHeight: 18,
+    fontWeight: "700",
+  },
+  planExercise: planningStyles.planExercise,
+  planExerciseName: planningStyles.planExerciseName,
+  planHeaderRow: planningStyles.planHeaderRow,
+  planColumnHeader: planningStyles.planColumnHeader,
+  planSetRow: planningStyles.planSetRow,
+  planSetNumber: planningStyles.planSetNumber,
+  planInput: planningStyles.planInput,
+  clearPlanButton: {
+    minHeight: 50,
+    marginTop: 24,
+    borderRadius: 15,
+    borderWidth: 1,
+    borderColor: "rgba(255,69,58,0.35)",
+    backgroundColor: "rgba(255,69,58,0.08)",
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 8,
+  },
+  clearPlanText: { color: "#FF453A", fontSize: 14, fontWeight: "900" },
   detailEmptyCard: {
     backgroundColor: "#111112",
     borderRadius: 20,
@@ -4618,5 +5471,22 @@ const localStyles = StyleSheet.create({
     color: "#32D74B",
     fontSize: 12,
     fontWeight: "900",
+  },
+  splitPauseModal: {
+    width: "88%",
+    maxWidth: 430,
+    borderRadius: 24,
+    backgroundColor: "#1C1C1E",
+    borderWidth: 1,
+    borderColor: "#2C2C2E",
+    padding: 22,
+  },
+  splitPauseMessage: {
+    color: "#A1A1A6",
+    fontSize: 14,
+    fontWeight: "700",
+    lineHeight: 20,
+    marginTop: 8,
+    marginBottom: 16,
   },
 });

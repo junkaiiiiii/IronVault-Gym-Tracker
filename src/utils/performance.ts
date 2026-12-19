@@ -1,5 +1,7 @@
 import {
   cleanExerciseNameForAttachments,
+  calculate1RM,
+  isMachineBrandApplicable,
   getExerciseAttachmentForStorage,
 } from "./helpers";
 
@@ -29,6 +31,15 @@ export type WorkoutPRRecord = {
 
 const CANONICAL_REP_PR_TARGETS = [1, 3, 5, 8, 10, 12, 15, 20];
 
+export function buildRepThresholdRecords<T>(items: T[], reps: (item: T) => number, weight: (item: T) => number) {
+  return CANONICAL_REP_PR_TARGETS.flatMap((target) => {
+    const eligible = items.filter((item) => reps(item) >= target);
+    const best = eligible.reduce<T | undefined>((current, item) =>
+      !current || weight(item) > weight(current) || (weight(item) === weight(current) && reps(item) > reps(current)) ? item : current, undefined);
+    return best ? [{ target, item: best }] : [];
+  });
+}
+
 const toNumber = (value: any): number => {
   const parsed =
     typeof value === "number" ? value : parseFloat(String(value ?? "0"));
@@ -50,7 +61,7 @@ export const calculateEstimated1RM = (
   const weight = toNumber(weightInput);
   const reps = toInt(repsInput);
   if (weight <= 0 || reps <= 0 || reps > 36) return 0;
-  return roundStat(weight * (1 + reps / 30));
+  return calculate1RM(String(weight), String(reps));
 };
 
 export const getSetRepsInfo = (set: any, isUnilateral?: boolean) => {
@@ -113,7 +124,17 @@ export const formatExercisePerformanceName = (exercise: any) => {
   return parts.join(" · ");
 };
 
-const getExerciseKey = getExercisePerformanceKey;
+const getExerciseKey = (exercise: any, gymId?: string | null) => {
+  const base = getExercisePerformanceKey(exercise);
+  if (!isMachineBrandApplicable(exercise) && normalizeName(exercise.equipment) !== "cable") return base;
+  const brand = normalizeName(exercise.equipmentTag || exercise.machineBrand || exercise.brand);
+  return JSON.stringify([base, gymId || null, brand]);
+};
+
+export function displayWeight(value: any, sourceKg: boolean | undefined, targetKg: boolean) {
+  if (typeof sourceKg !== "boolean" || sourceKg === targetKg) return value;
+  return Number((Number(value) * (targetKg ? 0.45359237 : 1 / 0.45359237)).toFixed(2));
+}
 const formatDisplayName = formatExercisePerformanceName;
 
 const getCompletedWorkingSets = (exercise: any) => {
@@ -147,8 +168,7 @@ const makeSetRecord = (exercise: any, set: any, workout?: any) => {
   };
 };
 
-const collectExerciseSetRecords = (workouts: any[] = []) => {
-  const recordsByKey = new Map<string, any[]>();
+const collectExerciseSetRecords = (workouts: any[], isKg: boolean, recordsByKey = new Map<string, any[]>()) => {
 
   workouts.forEach((workout: any) => {
     const exercises = Array.isArray(workout?.fullWorkoutData)
@@ -157,11 +177,11 @@ const collectExerciseSetRecords = (workouts: any[] = []) => {
 
     exercises.forEach((exercise: any) => {
       if (!exercise?.name) return;
-      const key = getExerciseKey(exercise);
+      const key = getExerciseKey(exercise, workout.gymId);
       const completedSets = getCompletedWorkingSets(exercise);
 
       completedSets.forEach((set: any) => {
-        const record = makeSetRecord(exercise, set, workout);
+        const record = makeSetRecord(exercise, { ...set, weight: displayWeight(set.weight, workout.isKg, isKg) }, workout);
         if (!recordsByKey.has(key)) recordsByKey.set(key, []);
         recordsByKey.get(key)?.push(record);
       });
@@ -191,7 +211,7 @@ const bestRecordBy = (items: any[], selector: (item: any) => number) => {
 };
 
 const bestWeightForRep = (items: any[], reps: number): number => {
-  const matching = items.filter((item) => item.reps === reps);
+  const matching = items.filter((item) => item.reps >= reps);
   if (!matching.length) return 0;
   return maxBy(matching, (item) => item.weight);
 };
@@ -239,15 +259,15 @@ const buildPR = ({
 export const detectWorkoutPRs = (
   currentExercises: any[] = [],
   previousWorkouts: any[] = [],
-  options: { isKg?: boolean } = {},
+  options: { isKg?: boolean; gymId?: string | null } = {},
+  previousRecords = collectExerciseSetRecords(previousWorkouts, options.isKg !== false),
 ): WorkoutPRRecord[] => {
-  const previousRecords = collectExerciseSetRecords(previousWorkouts);
   const unit = options.isKg === false ? "lbs" : "kg";
   const prs: WorkoutPRRecord[] = [];
 
   currentExercises.forEach((exercise: any) => {
     if (!exercise?.name) return;
-    const key = getExerciseKey(exercise);
+    const key = getExerciseKey(exercise, options.gymId);
     const previous = previousRecords.get(key) || [];
 
     // Do not label the user's first logged session for an exercise as a PR.
@@ -307,57 +327,22 @@ export const detectWorkoutPRs = (
       prs.push(volumeSetPR);
     }
 
-    const repCandidatesByTarget = new Map<
-      number,
-      { record: any; previousRepBest: number }
-    >();
-
-    currentRecords
-      .filter((record: any) => CANONICAL_REP_PR_TARGETS.includes(record.reps))
-      .map((record: any) => {
-        const previousRepBest = bestWeightForRep(previous, record.reps);
-        return { record, previousRepBest };
-      })
-      .filter(
-        ({
-          record,
-          previousRepBest,
-        }: {
-          record: any;
-          previousRepBest: number;
-        }) => record.weight > previousRepBest,
-      )
-      .forEach((candidate: { record: any; previousRepBest: number }) => {
-        const existing = repCandidatesByTarget.get(candidate.record.reps);
-        if (!existing) {
-          repCandidatesByTarget.set(candidate.record.reps, candidate);
-          return;
-        }
-
-        const candidateImprovement =
-          candidate.record.weight - candidate.previousRepBest;
-        const existingImprovement =
-          existing.record.weight - existing.previousRepBest;
-
-        if (candidateImprovement > existingImprovement) {
-          repCandidatesByTarget.set(candidate.record.reps, candidate);
-          return;
-        }
-
-        if (candidateImprovement === existingImprovement) {
-          if (candidate.record.weight > existing.record.weight) {
-            repCandidatesByTarget.set(candidate.record.reps, candidate);
-          }
-        }
-      });
-
-    Array.from(repCandidatesByTarget.values())
-      .sort((a, b) => a.record.reps - b.record.reps)
-      .forEach((candidate) => {
+    const improved = buildRepThresholdRecords(currentRecords, (record: any) => record.reps, (record: any) => record.weight)
+      .map(({ target, item }) => ({ target, record: item, previousRepBest: bestWeightForRep(previous, target) }))
+      .filter((candidate) => candidate.target > 1 && candidate.record.weight > candidate.previousRepBest);
+    // A set can improve multiple thresholds, but earns one rep achievement.
+    const bySet = new Map<any, typeof improved>();
+    improved.forEach((candidate) => {
+      const group = bySet.get(candidate.record) || [];
+      group.push(candidate);
+      bySet.set(candidate.record, group);
+    });
+    bySet.forEach((group) => {
+        const candidate = group[group.length - 1];
         const repPR = buildPR({
           record: candidate.record,
           type: "REP_MAX",
-          label: `New ${candidate.record.reps}RM`,
+          label: `Best for ${group.map((entry) => `${entry.target}+`).join(", ")} reps`,
           value: candidate.record.weight,
           previousValue: candidate.previousRepBest || null,
           unit,
@@ -511,26 +496,40 @@ export const buildHistoricalWorkoutPRMap = (
     .sort((a, b) => getWorkoutSortTimestamp(a) - getWorkoutSortTimestamp(b));
 
   const prMap: Record<string, WorkoutPRRecord[]> = {};
-  const previousWorkouts: any[] = [];
+  const lookup = createHistoricalWorkoutPRLookup(sorted, options);
 
   sorted.forEach((workout) => {
-    const existingPrs = Array.isArray(workout?.prs) ? workout.prs : [];
-    const computedPrs = detectWorkoutPRs(
-      Array.isArray(workout?.fullWorkoutData) ? workout.fullWorkoutData : [],
-      previousWorkouts,
-      options,
-    );
-
-    // Prefer the current PR rules for historical display so older saved raw PR arrays
-    // do not keep over-counting every set-level achievement. Fall back to saved PRs
-    // only when this workout cannot be recomputed for some reason.
-    const prs =
-      computedPrs.length > 0 || existingPrs.length === 0
-        ? computedPrs
-        : existingPrs;
-    prMap[String(workout.id)] = prs;
-    previousWorkouts.push(workout);
+    prMap[String(workout.id)] = lookup(workout);
   });
 
   return prMap;
+};
+
+// Build the chronological index once. A correction invalidates the snapshot,
+// so later achievements never depend on obsolete PR badges in stored workouts.
+export const createHistoricalWorkoutPRLookup = (workouts: any[], options: { isKg?: boolean } = {}) => {
+  const sorted = workouts.filter((workout) => workout?.id)
+    .slice().sort((a, b) => getWorkoutSortTimestamp(a) - getWorkoutSortTimestamp(b));
+  const positions = new Map(sorted.map((workout, index) => [String(workout.id), index]));
+  const cache = new Map<string, WorkoutPRRecord[]>();
+  const kg = new Map<string, any[]>();
+  const lbs = new Map<string, any[]>();
+  let cursor = 0;
+  return (workout: any): WorkoutPRRecord[] => {
+    if (!workout?.fullWorkoutData?.length) return Array.isArray(workout?.prs) ? workout.prs : [];
+    const id = String(workout?.id || "");
+    if (!cache.has(id)) {
+      const index = positions.get(id);
+      if (index === undefined) return [];
+      while (cursor <= index) {
+        const session = sorted[cursor++];
+        const isKg = session.isKg ?? options.isKg ?? true;
+        const exercises = Array.isArray(session.fullWorkoutData) ? session.fullWorkoutData : [];
+        cache.set(String(session.id), detectWorkoutPRs(exercises, [], { isKg, gymId: session.gymId }, isKg ? kg : lbs));
+        collectExerciseSetRecords([session], true, kg);
+        collectExerciseSetRecords([session], false, lbs);
+      }
+    }
+    return cache.get(id)!;
+  };
 };

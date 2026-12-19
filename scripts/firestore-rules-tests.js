@@ -6,8 +6,8 @@ const {
 } = require("@firebase/rules-unit-testing");
 
 const PROJECT_ID = "ironvault-rules-test";
-const TERMS_VERSION = "terms-2026-06-23";
-const PRIVACY_VERSION = "privacy-2026-06-23";
+const TERMS_VERSION = "terms-2026-10-01";
+const PRIVACY_VERSION = "privacy-2026-10-01";
 
 const tests = [];
 let testEnv;
@@ -22,6 +22,12 @@ const workoutDoc = (db, uid, workoutId) =>
   userDoc(db, uid).collection("workouts").doc(workoutId);
 const configDoc = (db, uid, configId) =>
   userDoc(db, uid).collection("configs").doc(configId);
+const trainingBlockDoc = (db, uid, blockId) =>
+  userDoc(db, uid).collection("trainingBlocks").doc(blockId);
+const trainingBlockWeekDoc = (db, uid, blockId, weekNumber) =>
+  trainingBlockDoc(db, uid, blockId)
+    .collection("weeks")
+    .doc(String(weekNumber));
 const usernameDoc = (db, username) => db.collection("usernames").doc(username);
 
 const legalAcceptance = (acceptedAt = 1782220000000) => ({
@@ -71,6 +77,7 @@ test("users can create and update their own legal/profile fields", async () => {
         restTimerEnabled: true,
         timerEnabled: true,
         autoCheckEnabled: false,
+        advancedFeaturesEnabled: true,
         rpeTrackingEnabled: true,
         plateCalcEnabled: true,
         nextSessionNotesEnabled: true,
@@ -101,6 +108,9 @@ test("users can create and update their own legal/profile fields", async () => {
 });
 
 test("users cannot write other users or unknown profile fields", async () => {
+  await assertFails(userDoc(authedDb("alice"), "alice").set(
+    { advancedFeaturesEnabled: "yes" }, { merge: true },
+  ));
   const aliceDb = authedDb("alice");
   const bobDb = authedDb("bob");
 
@@ -175,6 +185,11 @@ test("workouts respect ownership, id matching, and exercise cap", async () => {
     workoutDoc(aliceDb, "alice", "workout-1").set(
       workout({
         rpeTrackingEnabled: true,
+        trainingBlockId: "block-1",
+        trainingBlockCycle: 0,
+        trainingBlockWeek: 2,
+        trainingBlockDay: 3,
+        trainingBlockDeload: false,
         fullWorkoutData: [
           { exercise: "Bench Press", sets: [{ completed: true, rpe: "8.5" }] },
         ],
@@ -206,6 +221,81 @@ test("workouts respect ownership, id matching, and exercise cap", async () => {
         rpeTrackingEnabled: "yes",
       }),
     ),
+  );
+});
+
+test("training blocks and whole-week records are owner-only and bounded", async () => {
+  const aliceDb = authedDb("alice");
+  const bobDb = authedDb("bob");
+  const timestamp = 1782220000000;
+  const sourceDays = Array.from({ length: 7 }, (_, index) => ({
+    dayNumber: index + 1,
+    type: "rest",
+    label: "Rest",
+    template: null,
+  }));
+  const metadata = {
+    id: "block-1",
+    name: "Strength Block",
+    startDate: timestamp,
+    weekCount: 4,
+    deloadWeeks: [4],
+    repeat: true,
+    status: "scheduled",
+    unit: "KG",
+    sourceDays,
+    pauseState: null,
+    scheduleOverrides: {},
+    acknowledgedThrough: timestamp - 86400000,
+    lastPreparedCycle: 0,
+    createdAt: timestamp,
+    updatedAt: timestamp,
+  };
+
+  await assertSucceeds(
+    trainingBlockDoc(aliceDb, "alice", "block-1").set(metadata),
+  );
+  await assertSucceeds(
+    trainingBlockWeekDoc(aliceDb, "alice", "block-1", 1).set({
+      id: "block-1-week-1",
+      weekNumber: 1,
+      isDeload: false,
+      deloadMode: null,
+      days: sourceDays,
+      updatedAt: timestamp,
+    }),
+  );
+  await assertSucceeds(
+    trainingBlockWeekDoc(aliceDb, "alice", "block-1", 2).set({
+      id: "block-1-week-2",
+      weekNumber: 2,
+      isDeload: false,
+      days: sourceDays,
+      updatedAt: timestamp,
+    }),
+  );
+  await assertFails(
+    trainingBlockDoc(bobDb, "alice", "block-2").set({
+      ...metadata,
+      id: "block-2",
+    }),
+  );
+  await assertFails(
+    trainingBlockWeekDoc(aliceDb, "alice", "block-1", 25).set({
+      id: "block-1-week-25",
+      weekNumber: 25,
+      isDeload: false,
+      deloadMode: null,
+      days: sourceDays,
+      updatedAt: timestamp,
+    }),
+  );
+  await assertSucceeds(
+    trainingBlockDoc(aliceDb, "alice", "deleted-block").set({
+      id: "deleted-block",
+      deletedAt: timestamp,
+      updatedAt: timestamp,
+    }),
   );
 });
 

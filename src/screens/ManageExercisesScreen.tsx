@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo } from "react";
+import { buildRepThresholdRecords, displayWeight } from "../utils/performance";
 import {
   View,
   Text,
@@ -55,6 +56,7 @@ import {
 import CustomAlert from "../components/CustomAlert";
 import { LIMITS, cleanLimitedText, limitText } from "../constants/limits";
 import BlockingOverlay from "../components/BlockingOverlay";
+import { useScreenLoad } from "../components/ScreenLoading";
 import { formatRpeValue, parseRpeValue } from "../utils/rpe";
 
 const NO_ATTACHMENT_FILTER = "__no_attachment__";
@@ -70,10 +72,22 @@ export default function ManageExercisesScreen({ navigation }: any) {
   >("All");
   const [isFetchingAPI, setIsFetchingAPI] = useState(true);
   const [searchQuery, setSearchQuery] = useState("");
-  const [history, setHistory] = useState<any[]>([]);
+  const [storedHistory, setHistory] = useState<any[]>([]);
   const [gyms, setGyms] = useState<any[]>([]);
   const [activeFilter, setActiveFilter] = useState("All");
   const [metric, setMetric] = useState("LBS");
+  const history = useMemo(() => storedHistory.map((workout) => {
+    const targetKg = metric === "KG";
+    if (typeof workout.isKg !== "boolean" || workout.isKg === targetKg) return workout;
+    return {
+      ...workout, isKg: targetKg,
+      fullWorkoutData: (workout.fullWorkoutData || []).map((exercise: any) => ({
+        ...exercise, sets: Array.isArray(exercise.sets) ? exercise.sets.map((set: any) => ({
+          ...set, weight: displayWeight(set.weight, workout.isKg, targetKg),
+        })) : exercise.sets,
+      })),
+    };
+  }), [storedHistory, metric]);
   const [selectedEx, setSelectedEx] = useState<any>(null);
   const [isDetailVisible, setIsDetailVisible] = useState(false);
   const [detailRange, setDetailRange] = useState<
@@ -122,6 +136,7 @@ export default function ManageExercisesScreen({ navigation }: any) {
   });
   const [exerciseBlockingMessage, setExerciseBlockingMessage] = useState("");
   const exerciseBlockingRef = useRef(false);
+  const libraryRefreshRef = useRef({ running: false, lastFinished: 0 });
 
   const uid = auth.currentUser?.uid;
   const isExerciseBlocking = exerciseBlockingMessage.length > 0;
@@ -505,7 +520,7 @@ export default function ManageExercisesScreen({ navigation }: any) {
     await saveFavoriteExerciseNames(nextFavorites);
   };
 
-  const load = async () => {
+  const load = useScreenLoad(async () => {
     if (!uid) return;
     setIsFetchingAPI(true);
 
@@ -521,7 +536,15 @@ export default function ManageExercisesScreen({ navigation }: any) {
       setIsFetchingAPI(false); // Turn off loading spinner immediately
     }
 
-    // 2. Silently fetch the latest version from GitHub in the background
+    if (!loadedGlobalExercises.length) {
+      loadedGlobalExercises = INITIAL_EXERCISES;
+      setGlobalExercises(INITIAL_EXERCISES);
+    }
+    setIsFetchingAPI(false);
+    // Network refresh must not delay local history, brands, or favorites.
+    if (!libraryRefreshRef.current.running && Date.now() - libraryRefreshRef.current.lastFinished > 300000) {
+    libraryRefreshRef.current.running = true;
+    void (async () => {
     try {
       const fetchedData = await fetchGitHubExercises();
       if (fetchedData && fetchedData.length > 0) {
@@ -543,6 +566,9 @@ export default function ManageExercisesScreen({ navigation }: any) {
       }
     } finally {
       setIsFetchingAPI(false);
+      libraryRefreshRef.current = { running: false, lastFinished: Date.now() };
+    }
+    })();
     }
 
     const ex = await AsyncStorage.getItem(`@user_exercises_${uid}`);
@@ -596,7 +622,7 @@ export default function ManageExercisesScreen({ navigation }: any) {
     } else {
       setFavoriteExerciseNames([]);
     }
-  };
+  });
 
   useEffect(() => {
     const unsubscribe = navigation.addListener("focus", () => {
@@ -1292,29 +1318,10 @@ export default function ManageExercisesScreen({ navigation }: any) {
       return best;
     }, null);
 
-    const repPRMap = new Map<number, any>();
-    allSets.forEach((item: any) => {
-      const target = getReps(item.set, item.isUnilateral).bestSide;
-      if (!target || target <= 0) return;
-
-      const currentBest = repPRMap.get(target);
-      if (!currentBest) {
-        repPRMap.set(target, item);
-        return;
-      }
-
-      const itemWeight = getWeight(item.set);
-      const currentBestWeight = getWeight(currentBest.set);
-      if (itemWeight > currentBestWeight) {
-        repPRMap.set(target, item);
-      }
-    });
-
-    const canonicalRepTargets = [1, 3, 5, 8, 10, 12, 15, 20];
-    const repPRs = Array.from(repPRMap.entries())
-      .map(([target, item]) => ({ target, ...item }))
-      .filter((record: any) => canonicalRepTargets.includes(record.target))
-      .sort((a, b) => a.target - b.target);
+    const repPRs = buildRepThresholdRecords(allSets,
+      (item: any) => getReps(item.set, item.isUnilateral).bestSide,
+      (item: any) => getWeight(item.set),
+    ).map(({ target, item }) => ({ target, ...item }));
 
     const recordCount =
       (bestWeightItem ? 1 : 0) +
@@ -2716,7 +2723,7 @@ export default function ManageExercisesScreen({ navigation }: any) {
                               style={localStyles.repRecordChip}
                             >
                               <Text style={localStyles.repRecordLabel}>
-                                {record.target}RM
+                                {record.target}+ reps
                               </Text>
                               <Text
                                 style={localStyles.repRecordValue}

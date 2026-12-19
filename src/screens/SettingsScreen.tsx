@@ -1,4 +1,6 @@
 import React, { useState, useEffect, useRef } from "react";
+import { readAdvancedFeaturesEnabled } from "../utils/advancedFeatures";
+import { loadTrainingBlocks, saveTrainingBlocks } from "../utils/trainingBlocks";
 import {
   View,
   Text,
@@ -24,6 +26,8 @@ import { DEFAULT_PLATES_KG, DEFAULT_PLATES_LBS } from "../constants/data";
 
 import { auth, db } from "../config/firebaseConfig";
 import { deleteUser, signOut } from "firebase/auth";
+import { hasAppleProvider, prepareAppleAccountDeletion } from "../utils/appleAccountDeletion";
+import { AppleRevocationError } from "../utils/appleRevocation";
 import {
   doc,
   getDoc,
@@ -60,6 +64,7 @@ import {
 import type { CloudRestoreCategory } from "../utils/firebaseSync";
 
 import BlockingOverlay from "../components/BlockingOverlay";
+import { useScreenLoad } from "../components/ScreenLoading";
 import LegalDocument from "../components/LegalDocument";
 import {
   LEGAL_DOCUMENTS,
@@ -272,6 +277,7 @@ const getSyncSummaryChips = (status: any) => [
   `${status?.workouts ?? 0} workouts`,
   `${status?.templates ?? 0} templates`,
   `${status?.folders ?? 0} folders`,
+  `${status?.trainingBlocks ?? 0} blocks`,
   `${status?.personalExercises ?? 0} exercises`,
   `${status?.favoriteExercises ?? 0} favorites`,
   `${status?.gyms ?? 0} gyms`,
@@ -305,6 +311,12 @@ const RESTORE_CATEGORY_OPTIONS: {
     title: "Folders & Splits",
     subtitle: "Template folders, split days, and active split links.",
     icon: "folder-outline",
+  },
+  {
+    key: "trainingBlocks",
+    title: "Training Blocks",
+    subtitle: "Generated weeks, deloads, plans, and schedule state.",
+    icon: "calendar-outline",
   },
   {
     key: "personalExercises",
@@ -406,6 +418,7 @@ const buildBackupPreviewSummary = (preview: any) => {
     formatBackupPreviewCount("Workouts", totals.workouts ?? 0, additions.workouts ?? 0),
     formatBackupPreviewCount("Templates", totals.templates ?? 0, additions.templates ?? 0),
     formatBackupPreviewCount("Folders", totals.folders ?? 0, additions.folders ?? 0),
+    formatBackupPreviewCount("Training blocks", totals.trainingBlocks ?? 0, additions.trainingBlocks ?? 0),
     formatBackupPreviewCount("Exercises", totals.personalExercises ?? 0, additions.personalExercises ?? 0),
     formatBackupPreviewCount("Favorites", totals.favoriteExercises ?? 0, additions.favoriteExercises ?? 0),
     formatBackupPreviewCount("Gyms", totals.gyms ?? 0, additions.gyms ?? 0),
@@ -424,6 +437,7 @@ const buildImportCompleteSummary = (importResult: any) => {
     `Workouts added: ${added.workouts ?? 0}`,
     `Templates added: ${added.templates ?? 0}`,
     `Folders added: ${added.folders ?? 0}`,
+    `Training blocks added: ${added.trainingBlocks ?? 0}`,
     `Exercises added: ${added.personalExercises ?? 0}`,
     `Favorites added: ${added.favoriteExercises ?? 0}`,
     `Gyms added: ${added.gyms ?? 0}`,
@@ -472,6 +486,9 @@ export default function SettingsScreen({ navigation }: any) {
   const [timerEnabled, setTimerEnabled] = useState(true);
   const [autoCheckEnabled, setAutoCheckEnabled] = useState(false);
   const [rpeTrackingEnabled, setRpeTrackingEnabled] = useState(false);
+  const [advancedEnabled, setAdvancedEnabled] = useState(false);
+  const [isSavingAdvanced, setIsSavingAdvanced] = useState(false);
+  const advancedSaveRef = useRef(false);
   const [plateCalcEnabled, setPlateCalcEnabled] = useState(true);
   const [nextSessionNotesEnabled, setNextSessionNotesEnabled] =
     useState(false);
@@ -498,12 +515,16 @@ export default function SettingsScreen({ navigation }: any) {
   const [isDeleteModalVisible, setIsDeleteModalVisible] = useState(false);
   const [deleteConfirmationText, setDeleteConfirmationText] = useState("");
   const [isDeleting, setIsDeleting] = useState(false);
+  const deleteInFlightRef = useRef(false);
 
   const [isGuideVisible, setIsGuideVisible] = useState(false);
   const [isLegalModalVisible, setIsLegalModalVisible] = useState(false);
   const [legalTab, setLegalTab] = useState<LegalDocumentType>("terms");
 
   const [gyms, setGyms] = useState<any[]>([]);
+  const [gymsExpanded, setGymsExpanded] = useState(false);
+  const [brandsExpanded, setBrandsExpanded] = useState(false);
+  const [restoreExpanded, setRestoreExpanded] = useState(false);
   const [isGymModalVisible, setIsGymModalVisible] = useState(false);
   const [gymName, setGymName] = useState("");
   const [gymDefaultBrand, setGymDefaultBrand] = useState<string | null>(null);
@@ -585,6 +606,9 @@ export default function SettingsScreen({ navigation }: any) {
 
   useEffect(() => {
     const unsubscribe = navigation.addListener("focus", () => {
+      setGymsExpanded(false);
+      setBrandsExpanded(false);
+      setRestoreExpanded(false);
       requestAnimationFrame(() => {
         scrollRef.current?.scrollTo({ y: 0, animated: false });
       });
@@ -592,14 +616,14 @@ export default function SettingsScreen({ navigation }: any) {
     return unsubscribe;
   }, [navigation]);
 
-  useEffect(() => {
+  const loadSettings = useScreenLoad(async () => {
     if (!uid) return;
-    (async () => {
       const m = await AsyncStorage.getItem(`@user_metric_${uid}`);
       const r = await AsyncStorage.getItem(`@rest_time_${uid}`);
       const te = await AsyncStorage.getItem(`@rest_timer_enabled_${uid}`);
       const ac = await AsyncStorage.getItem(`@auto_check_enabled_${uid}`);
       const rpe = await AsyncStorage.getItem(`@rpe_tracking_enabled_${uid}`);
+      setAdvancedEnabled(await readAdvancedFeaturesEnabled(uid));
       const pc = await AsyncStorage.getItem(`@plate_calc_enabled_${uid}`);
       const nsn = await readNextSessionNotesEnabled(uid);
       const pkg = await AsyncStorage.getItem(`@plates_kg_${uid}`);
@@ -820,8 +844,8 @@ export default function SettingsScreen({ navigation }: any) {
           }
         }
       }
-    })();
-  }, [uid]);
+  });
+  useEffect(() => { loadSettings(); }, [uid, loadSettings]);
 
   const saveGyms = async (newGyms: any[]) => {
     const sanitizedGyms = sanitizeGymsForStorage(newGyms);
@@ -1166,6 +1190,8 @@ export default function SettingsScreen({ navigation }: any) {
                   AsyncStorage.getItem(`@global_variants_${uid}`),
                 ]);
 
+              setAdvancedEnabled(await readAdvancedFeaturesEnabled(uid));
+              setNextSessionNotesEnabled(await readNextSessionNotesEnabled(uid));
               if (m) setMetric(m);
               if (r) setRest(String(clampRestSeconds(r)));
               if (te !== null) setTimerEnabled(te === "true");
@@ -1277,6 +1303,8 @@ ${failedStatus.lastSyncedAt ? `Last successful sync: ${formatSyncTime(failedStat
         getLocalCloudSyncStatus(uid),
       ]);
 
+    setAdvancedEnabled(await readAdvancedFeaturesEnabled(uid));
+    setNextSessionNotesEnabled(await readNextSessionNotesEnabled(uid));
     if (m) setMetric(m);
     if (r) setRest(String(clampRestSeconds(r)));
     if (te !== null) setTimerEnabled(te === "true");
@@ -1568,6 +1596,7 @@ Only the selected categories were replaced. A before-restore backup was kept on 
   };
 
   const handleDeleteAccount = async () => {
+    if (deleteInFlightRef.current) return;
     if (deleteConfirmationText !== "CONFIRM") {
       Alert.alert(
         "Invalid Input",
@@ -1577,9 +1606,9 @@ Only the selected categories were replaced. A before-restore backup was kept on 
     }
 
     const userToDelete = auth.currentUser;
-    if (!uid || !userToDelete) return;
+    if (!uid || !userToDelete || userToDelete.uid !== uid) return;
 
-    if (!hasRecentSignIn()) {
+    if (!hasAppleProvider(userToDelete) && !hasRecentSignIn()) {
       setIsDeleteModalVisible(false);
       setDeleteConfirmationText("");
       Alert.alert(
@@ -1589,6 +1618,7 @@ Only the selected categories were replaced. A before-restore backup was kept on 
       return;
     }
 
+    deleteInFlightRef.current = true;
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Heavy);
     setIsDeleting(true);
 
@@ -1604,9 +1634,12 @@ Only the selected categories were replaced. A before-restore backup was kept on 
 
     let usernameReservations: { ref: any; data: any }[] = [];
     let cloudDataDeleteStarted = false;
+    let appleRevoked = false;
 
     try {
-      await userToDelete.getIdToken(true);
+      appleRevoked = await prepareAppleAccountDeletion(userToDelete);
+      await userToDelete.getIdToken(!appleRevoked);
+      if (auth.currentUser?.uid !== uid) throw new Error("Signed-in account changed. Please try again.");
 
       const usernamesRef = collection(db, "usernames");
       const q = query(usernamesRef, where("uid", "==", uid));
@@ -1630,6 +1663,15 @@ Only the selected categories were replaced. A before-restore backup was kept on 
 
       const configsSnap = await getDocs(collection(db, "users", uid, "configs"));
       await Promise.all(configsSnap.docs.map((d) => deleteDoc(d.ref)));
+
+      const trainingBlocksSnap = await getDocs(
+        collection(db, "users", uid, "trainingBlocks"),
+      );
+      for (const blockDoc of trainingBlocksSnap.docs) {
+        const weeksSnap = await getDocs(collection(blockDoc.ref, "weeks"));
+        await Promise.all(weeksSnap.docs.map((weekDoc) => deleteDoc(weekDoc.ref)));
+        await deleteDoc(blockDoc.ref);
+      }
 
       await deleteDoc(doc(db, "users", uid));
 
@@ -1657,7 +1699,13 @@ Only the selected categories were replaced. A before-restore backup was kept on 
       setIsDeleteModalVisible(false);
       setDeleteConfirmationText("");
 
-      if (error.code === "auth/requires-recent-login") {
+      if (error.code === "ERR_REQUEST_CANCELED") {
+        return;
+      } else if (error instanceof AppleRevocationError) {
+        Alert.alert("Account Not Deleted", error.message);
+      } else if (appleRevoked) {
+        Alert.alert("Deletion Not Finished", "Apple access was revoked, but IronVault account deletion did not finish. Your local data has been kept. Sign in with Apple again and retry deletion. Contact support if this continues.");
+      } else if (error.code === "auth/requires-recent-login") {
         Alert.alert(
           "Security Verification Required",
           "For your security, you must log out and log back in before deleting your account. No local data has been deleted.",
@@ -1671,6 +1719,9 @@ Only the selected categories were replaced. A before-restore backup was kept on 
           ),
         );
       }
+    } finally {
+      deleteInFlightRef.current = false;
+      setIsDeleting(false);
     }
   };
 
@@ -1840,6 +1891,7 @@ Only the selected categories were replaced. A before-restore backup was kept on 
     iconColor = "#32D74B",
     right,
     onPress,
+    expanded,
     isLast = false,
   }: any) => {
     const RowWrapper: any = onPress ? TouchableOpacity : View;
@@ -1848,6 +1900,8 @@ Only the selected categories were replaced. A before-restore backup was kept on 
       <RowWrapper
         activeOpacity={0.75}
         onPress={onPress}
+        accessibilityRole={onPress ? "button" : undefined}
+        accessibilityState={expanded === undefined ? undefined : { expanded }}
         style={{
           minHeight: 72,
           paddingVertical: 14,
@@ -2824,6 +2878,26 @@ Only the selected categories were replaced. A before-restore backup was kept on 
         </View>
 
         <View style={{ marginBottom: 26 }}>
+          <SectionTitle title="Help" />
+          <SettingsCard>
+            <SettingRow
+              title="User Guide"
+              subtitle="Find quick answers or practise with sample workouts, splits and plans."
+              icon="book-outline"
+              iconColor="#0A84FF"
+              onPress={() => {
+                Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                navigation.navigate("OnboardingGuide", { manual: true });
+              }}
+              isLast
+              right={
+                <Ionicons name="chevron-forward" size={22} color="#8E8E93" />
+              }
+            />
+          </SettingsCard>
+        </View>
+
+        <View style={{ marginBottom: 26 }}>
           <SectionTitle title="Training Preferences" />
           <View
             style={{
@@ -3046,6 +3120,38 @@ Only the selected categories were replaced. A before-restore backup was kept on 
             />
 
             <SettingRow
+              title="Advanced Features"
+              subtitle="RPE, training blocks, next-session notes, and planned sets."
+              icon="options-outline"
+              right={isSavingAdvanced ? <ActivityIndicator color="#32D74B" accessibilityLabel="Saving advanced settings" /> : <TogglePill options={["ON", "OFF"]} value={advancedEnabled ? "ON" : "OFF"}
+                onChange={async (next: string) => {
+                  if (!uid || advancedSaveRef.current) return;
+                  advancedSaveRef.current = true;
+                  setIsSavingAdvanced(true);
+                  const enabled = next === "ON";
+                  try {
+                    if (!enabled) {
+                      const blocks = await loadTrainingBlocks(uid);
+                      await saveTrainingBlocks(blocks.map(block => ({ ...block, status: "disabled" as const, updatedAt: Date.now() })));
+                    }
+                    await AsyncStorage.multiSet([
+                      [`@advanced_features_enabled_${uid}`, String(enabled)],
+                      ...(!enabled ? [
+                        [`@rpe_tracking_enabled_${uid}`, "false"],
+                        [`@next_session_notes_enabled_${uid}`, "false"],
+                      ] as [string, string][] : []),
+                    ]);
+                    setAdvancedEnabled(enabled);
+                    if (!enabled) { setRpeTrackingEnabled(false); setNextSessionNotesEnabled(false); }
+                    syncSettingsToCloud({ advancedFeaturesEnabled: enabled, ...(!enabled ? { rpeTrackingEnabled: false, nextSessionNotesEnabled: false } : {}) })
+                      .catch(error => console.log("Advanced settings cloud sync delayed", error));
+                  } catch {
+                    Alert.alert("Could Not Save", "Please try changing Advanced Features again.");
+                  } finally { advancedSaveRef.current = false; setIsSavingAdvanced(false); }
+                }} />}
+            />
+            {advancedEnabled && <View pointerEvents={isSavingAdvanced ? "none" : "auto"}>
+            <SettingRow
               title="RPE Tracking"
               subtitle="Add optional effort ratings to warm-up and working sets."
               icon="speedometer-outline"
@@ -3099,6 +3205,7 @@ Only the selected categories were replaced. A before-restore backup was kept on 
               }
             />
 
+            </View>}
             <SettingRow
               title="Plate Calculator"
               subtitle="Show plate loading tools inside workouts."
@@ -3207,8 +3314,21 @@ Only the selected categories were replaced. A before-restore backup was kept on 
           <SettingsCard style={{ marginBottom: 12 }}>
             <SettingRow
               title="Gyms"
+              subtitle={`${gyms.length} ${gyms.length === 1 ? "location" : "locations"}`}
+              icon="location-outline"
+              isLast
+              expanded={gymsExpanded}
+              onPress={() => setGymsExpanded((value) => !value)}
+              right={<Ionicons name={gymsExpanded ? "chevron-up" : "chevron-down"} size={20} color="#8E8E93" />}
+            />
+          </SettingsCard>
+          {gymsExpanded && <>
+          <SettingsCard style={{ marginBottom: 12 }}>
+            <SettingRow
+              title="Add Gym"
               subtitle={`${gyms.length} ${gyms.length === 1 ? "location" : "locations"} configured${gyms.some((g: any) => g.defaultMachineBrand) ? " · default brands enabled" : ""}`}
               icon="location-outline"
+              isLast
               right={
                 <TouchableOpacity
                   onPress={() => {
@@ -3246,35 +3366,6 @@ Only the selected categories were replaced. A before-restore backup was kept on 
               }
             />
 
-            <SettingRow
-              title="Machine Brands"
-              subtitle={`${machineBrandOptions.length} brands available for gym defaults and machine/cable exercise tags.`}
-              icon="construct-outline"
-              isLast
-              right={
-                <TouchableOpacity
-                  onPress={() => setIsGlobalVariantModalVisible(true)}
-                  style={{
-                    paddingHorizontal: 12,
-                    paddingVertical: 8,
-                    borderRadius: 999,
-                    backgroundColor: "rgba(50, 215, 75, 0.14)",
-                    borderWidth: 1,
-                    borderColor: "rgba(50, 215, 75, 0.45)",
-                  }}
-                >
-                  <Text
-                    style={{
-                      color: "#32D74B",
-                      fontWeight: "900",
-                      fontSize: 13,
-                    }}
-                  >
-                    + Add
-                  </Text>
-                </TouchableOpacity>
-              }
-            />
           </SettingsCard>
 
           {gyms.length === 0 ? (
@@ -3368,7 +3459,24 @@ Only the selected categories were replaced. A before-restore backup was kept on 
             </View>
           )}
 
-          <SettingsCard style={{ marginTop: 12 }}>
+          </>}
+
+          <SettingsCard style={{ marginTop: gymsExpanded ? 12 : 0 }}>
+            <SettingRow
+              title="Machine Brands"
+              subtitle={`${machineBrandOptions.length} brands`}
+              icon="construct-outline"
+              isLast={!brandsExpanded}
+              expanded={brandsExpanded}
+              onPress={() => setBrandsExpanded((value) => !value)}
+              right={<Ionicons name={brandsExpanded ? "chevron-up" : "chevron-down"} size={20} color="#8E8E93" />}
+            />
+            {brandsExpanded && <>
+            <SettingRow
+              title="Add Machine Brand"
+              onPress={() => setIsGlobalVariantModalVisible(true)}
+              right={<Ionicons name="add" size={22} color="#32D74B" />}
+            />
             {[...DEFAULT_VARIANTS, ...globalVariants].map((variant, index) => {
               const isDefault = DEFAULT_VARIANTS.includes(variant);
               const allBrands = [...DEFAULT_VARIANTS, ...globalVariants];
@@ -3436,6 +3544,7 @@ Only the selected categories were replaced. A before-restore backup was kept on 
                 </View>
               );
             })}
+            </>}
           </SettingsCard>
         </View>
 
@@ -3614,7 +3723,7 @@ Only the selected categories were replaced. A before-restore backup was kept on 
                 }}
               >
                 Data is always saved locally first. Cloud sync backs up workouts,
-                templates, folders, exercises, gyms, machine brands, and settings
+                templates, folders, training blocks, exercises, gyms, machine brands, and settings
                 when your connection is available.
               </Text>
             </View>
@@ -3660,12 +3769,17 @@ Only the selected categories were replaced. A before-restore backup was kept on 
           </Text>
 
           <SettingsCard>
-            <View
+            <TouchableOpacity
+              activeOpacity={0.75}
+              accessibilityRole="button"
+              accessibilityLabel="Restore from Cloud"
+              accessibilityState={{ expanded: restoreExpanded }}
+              onPress={() => setRestoreExpanded((value) => !value)}
               style={{
                 padding: 18,
                 flexDirection: "row",
                 alignItems: "center",
-                borderBottomWidth: 1,
+                borderBottomWidth: restoreExpanded ? 1 : 0,
                 borderBottomColor: "#2C2C2E",
               }}
             >
@@ -3680,7 +3794,7 @@ Only the selected categories were replaced. A before-restore backup was kept on 
                   marginRight: 12,
                 }}
               >
-                {isRestorePreviewLoading ? (
+                {isRestorePreviewLoading || isRestoringCloudData ? (
                   <ActivityIndicator size="small" color="#0A84FF" />
                 ) : (
                   <Ionicons
@@ -3690,7 +3804,7 @@ Only the selected categories were replaced. A before-restore backup was kept on 
                   />
                 )}
               </View>
-              <View style={{ flex: 1 }}>
+              <View style={{ flex: 1, paddingRight: 12 }}>
                 <Text style={{ color: "#FFF", fontSize: 18, fontWeight: "900" }}>
                   Restore from Cloud
                 </Text>
@@ -3706,7 +3820,7 @@ Only the selected categories were replaced. A before-restore backup was kept on 
                   Replace selected categories on this device with your cloud
                   copy.
                 </Text>
-                <Text
+                {restoreExpanded && <Text
                   style={{
                     color: "#C7C7CC",
                     fontSize: 12,
@@ -3717,10 +3831,16 @@ Only the selected categories were replaced. A before-restore backup was kept on 
                   {restorePreview?.readAt
                     ? `Cloud checked: ${formatBackupPreviewDate(restorePreview.readAt)}`
                     : "Check your cloud copy before restoring."}
-                </Text>
+                </Text>}
               </View>
-            </View>
+              <Ionicons
+                name={restoreExpanded ? "chevron-up" : "chevron-down"}
+                size={20}
+                color="#8E8E93"
+              />
+            </TouchableOpacity>
 
+            {restoreExpanded && <>
             {RESTORE_CATEGORY_OPTIONS.map((option, index) => {
               const selected = selectedRestoreCategories.includes(option.key);
               const count = restoreCategoryCounts[option.key];
@@ -3883,9 +4003,10 @@ Only the selected categories were replaced. A before-restore backup was kept on 
                 </Text>
               </TouchableOpacity>
             </View>
+            </>}
           </SettingsCard>
 
-          <View
+          {restoreExpanded && <View
             style={{
               marginTop: 12,
               backgroundColor: "rgba(10, 132, 255, 0.08)",
@@ -3906,7 +4027,7 @@ Only the selected categories were replaced. A before-restore backup was kept on 
               Cloud Restore is replace-only for the checked categories. It keeps
               a before-restore backup on this device before making changes.
             </Text>
-          </View>
+          </View>}
 
           <Text
             style={{
@@ -3980,25 +4101,6 @@ Only the selected categories were replaced. A before-restore backup was kept on 
         </View>
 
 
-        <View style={{ marginBottom: 26 }}>
-          <SectionTitle title="Help" />
-          <SettingsCard>
-            <SettingRow
-              title="Quick Start Guide"
-              subtitle="Learn the simple flow: add a gym, start a workout, log sets, finish, and save templates only when useful."
-              icon="book-outline"
-              iconColor="#0A84FF"
-              onPress={() => {
-                Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-                navigation.navigate("OnboardingGuide", { manual: true });
-              }}
-              isLast
-              right={
-                <Ionicons name="chevron-forward" size={22} color="#8E8E93" />
-              }
-            />
-          </SettingsCard>
-        </View>
 
 
         <View style={{ marginBottom: 26 }}>

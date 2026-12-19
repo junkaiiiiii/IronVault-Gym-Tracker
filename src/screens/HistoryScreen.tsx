@@ -1,3 +1,5 @@
+import NativeDateTimeField from "../components/NativeDateTimeField";
+import { localDayDate } from "../utils/dateSelection";
 import React, {
   useCallback,
   useEffect,
@@ -29,13 +31,13 @@ import {
   markWorkoutDeletedLocally,
   pushWorkoutToCloud,
   safeJsonParse,
-  saveLocalWorkoutHistory,
+  changeWorkoutHistory,
   syncWorkoutHistoryWithCloud,
 } from "../utils/firebaseSync";
 import { styles } from "../constants/globalStyles";
 import { Colors } from "../theme";
 import {
-  buildHistoricalWorkoutPRMap,
+  createHistoricalWorkoutPRLookup,
   getUniquePRExerciseCount,
 } from "../utils/performance";
 import { formatExerciseDisplayName } from "../utils/helpers";
@@ -44,6 +46,7 @@ import {
 } from "../constants/limits";
 import UndoToast from "../components/UndoToast";
 import BlockingOverlay from "../components/BlockingOverlay";
+import { useScreenLoad } from "../components/ScreenLoading";
 
 type GymOption = {
   id: string;
@@ -397,23 +400,27 @@ export default function HistoryScreen({ navigation }: any) {
   const actionMenuOpenRef = useRef(false);
   const uid = auth.currentUser?.uid;
   const isHistoryBlocking = isSavingEndTime;
+  const [hasLoaded, setHasLoaded] = useState(false);
+  const cloudRefreshRef = useRef({ running: false, finishedAt: 0 });
 
-  const load = async () => {
+  const load = useScreenLoad(async () => {
     if (!uid) return;
     setLoading(true);
 
     try {
-      const pref = await AsyncStorage.getItem(`@user_metric_${uid}`);
+      const [localData, settings] = await Promise.all([
+        getLocalWorkoutHistory(uid),
+        AsyncStorage.multiGet([`@user_metric_${uid}`, `@user_gyms_${uid}`, `@workout_templates_${uid}`]),
+      ]);
+      const values = new Map(settings);
+      const pref = values.get(`@user_metric_${uid}`);
       setIsGlobalKg(pref === "KG");
 
-      const savedGyms = await AsyncStorage.getItem(`@user_gyms_${uid}`);
+      const savedGyms = values.get(`@user_gyms_${uid}`);
       setGyms(savedGyms ? safeJsonParse(savedGyms, []) : []);
-      const savedTemplates = await AsyncStorage.getItem(
-        `@workout_templates_${uid}`,
-      );
+      const savedTemplates = values.get(`@workout_templates_${uid}`);
       setTemplates(savedTemplates ? safeJsonParse(savedTemplates, []) : []);
 
-      const localData = await getLocalWorkoutHistory(uid);
       setHistory(
         localData
           .filter((workout: any) => workout && workout.id)
@@ -422,6 +429,8 @@ export default function HistoryScreen({ navigation }: any) {
           ),
       );
 
+      if (!cloudRefreshRef.current.running && Date.now() - cloudRefreshRef.current.finishedAt > 60000) {
+      cloudRefreshRef.current.running = true;
       syncWorkoutHistoryWithCloud()
         .then(async () => {
           const mergedData = await getLocalWorkoutHistory(uid);
@@ -436,7 +445,10 @@ export default function HistoryScreen({ navigation }: any) {
         })
         .catch((error) => {
           console.log("History cloud refresh delayed:", error);
+        }).finally(() => {
+          cloudRefreshRef.current = { running: false, finishedAt: Date.now() };
         });
+      }
     } catch (error) {
       console.error("Failed to sync history with cloud:", error);
 
@@ -461,8 +473,9 @@ export default function HistoryScreen({ navigation }: any) {
       );
     } finally {
       setLoading(false);
+      setHasLoaded(true);
     }
-  };
+  }, !hasLoaded);
 
   const dateFilteredHistory = useMemo(() => {
     if (historyFilter === "ALL") return history;
@@ -505,24 +518,13 @@ export default function HistoryScreen({ navigation }: any) {
     );
   }, [gymFilteredHistory, selectedTemplateId]);
 
-  const workoutPRMap = useMemo(() => {
-    return buildHistoricalWorkoutPRMap(history, { isKg: isGlobalKg });
-  }, [history, isGlobalKg]);
-
-  const getWorkoutPRs = useCallback(
-    (workout: any) => {
-      const saved = Array.isArray(workout?.prs) ? workout.prs : [];
-      if (saved.length > 0) return saved;
-      return workoutPRMap[String(workout?.id || "")] || [];
-    },
-    [workoutPRMap],
-  );
+  const getWorkoutPRs = useMemo(() => createHistoricalWorkoutPRLookup(history, { isKg: isGlobalKg }), [history, isGlobalKg]);
 
   const highlightFilteredHistory = useMemo(() => {
     if (highlightFilter === "ALL") return templateFilteredHistory;
     if (highlightFilter === "PRS") {
       return templateFilteredHistory.filter(
-        (workout) => getWorkoutPRs(workout).length > 0 || !!workout?.prType,
+        (workout) => getWorkoutPRs(workout).length > 0 || (!workout.fullWorkoutData?.length && !!workout?.prType),
       );
     }
     return templateFilteredHistory.filter(hasRemark);
@@ -695,7 +697,7 @@ export default function HistoryScreen({ navigation }: any) {
 
     Promise.resolve()
       .then(async () => {
-        await saveLocalWorkoutHistory(updatedHistory, uid);
+        await changeWorkoutHistory(uid, (rows) => rows.filter((row) => String(row.id) !== String(workout.id)));
         await markWorkoutDeletedLocally(String(workout?.id || ""), uid);
 
         deleteWorkoutFromCloud(String(workout?.id || ""), uid).catch((error) => {
@@ -703,7 +705,8 @@ export default function HistoryScreen({ navigation }: any) {
         });
       })
       .catch((error) => {
-        console.log("Workout delete persistence delayed:", error);
+        Alert.alert("Delete Not Confirmed", "Check History before trying again.");
+        void load();
       });
   };
 
@@ -719,13 +722,6 @@ export default function HistoryScreen({ navigation }: any) {
     actionMenuOpenRef.current = true;
     setActionWorkout(workout);
   };
-
-  const editActionWorkout = useCallback(() => {
-    if (!actionWorkout) return;
-    const workoutToEdit = actionWorkout;
-    closeWorkoutActions();
-    navigation.navigate("Workout", { editData: workoutToEdit });
-  }, [actionWorkout, closeWorkoutActions, navigation]);
 
   const deleteActionWorkout = useCallback(() => {
     if (!actionWorkout) return;
@@ -756,9 +752,9 @@ export default function HistoryScreen({ navigation }: any) {
 
     Promise.resolve()
       .then(async () => {
-        await saveLocalWorkoutHistory(restoredHistory, uid);
+        await changeWorkoutHistory(uid, (rows) => rows.some((row) => row.id === restoredWorkout.id) ? rows : [...rows, restoredWorkout]);
         await clearWorkoutDeletedLocally(String(restoredWorkout?.id || ""), uid);
-        pushWorkoutToCloud(restoredWorkout).catch((error) => {
+        pushWorkoutToCloud(restoredWorkout, uid).catch((error) => {
           console.log("Workout restore cloud sync delayed:", error);
         });
       })
@@ -788,7 +784,7 @@ export default function HistoryScreen({ navigation }: any) {
 
     const finishedAt = parseLocalDateTimeInput(endDateInput, endTimeInput);
     if (!finishedAt) {
-      Alert.alert("Invalid End Time", "Use the format YYYY-MM-DD and HH:mm.");
+      Alert.alert("Invalid End Time", "Choose a valid end date and time.");
       return;
     }
     if (finishedAt > Date.now()) {
@@ -832,10 +828,12 @@ export default function HistoryScreen({ navigation }: any) {
 
     try {
       setIsSavingEndTime(true);
-      setHistory(updatedHistory);
-      await saveLocalWorkoutHistory(updatedHistory, uid);
+      const saved = await changeWorkoutHistory(uid, (rows) => rows.map((row) =>
+        row.id === updatedWorkout.id ? { ...row, finishedAt, completedAt: finishedAt, timestamp: finishedAt,
+          duration: updatedWorkout.duration, durationSeconds, updatedAt: updatedWorkout.updatedAt } : row));
+      setHistory(saved.sort((a, b) => getWorkoutTimestamp(b) - getWorkoutTimestamp(a)));
       closeEditEndTime();
-      pushWorkoutToCloud(updatedWorkout).catch((error) => {
+      pushWorkoutToCloud(saved.find((row) => row.id === updatedWorkout.id), uid).catch((error) => {
         console.log("Workout end-time cloud sync delayed:", error);
       });
     } catch (error) {
@@ -1219,13 +1217,14 @@ export default function HistoryScreen({ navigation }: any) {
       item.gymName || gyms.find((gym) => gym.id === item.gymId)?.name || null;
     const workoutPRs = getWorkoutPRs(item);
     const workoutPRExerciseCount = getUniquePRExerciseCount(workoutPRs);
-    const hasFooterBadges = workoutPRExerciseCount > 0 || item.prType || hasRemark(item);
+    const legacyPR = !item.fullWorkoutData?.length && item.prType;
+    const hasFooterBadges = workoutPRExerciseCount > 0 || legacyPR || hasRemark(item);
 
     return (
       <TouchableOpacity
         style={localStyles.card}
         activeOpacity={0.85}
-        onPress={() => navigation.navigate("Workout", { editData: item })}
+        onPress={() => navigation.navigate("Workout", { editData: { ...item, prs: workoutPRs } })}
         onLongPress={() => openWorkoutActions(item)}
       >
         <View style={localStyles.cardTopRow}>
@@ -1264,21 +1263,14 @@ export default function HistoryScreen({ navigation }: any) {
 
           <View style={localStyles.sessionInfoDivider} />
 
-          <TouchableOpacity
-            style={localStyles.endTimeInlineRow}
-            activeOpacity={0.86}
-            onPress={() => openEditEndTime(item)}
-          >
+          <View style={localStyles.endTimeInlineRow}>
             <View style={localStyles.endTimeInlineCopy}>
               <Text style={localStyles.sessionInfoLabel}>Ended</Text>
               <Text style={localStyles.sessionInfoValue} numberOfLines={1}>
                 {formatEndTimeLabel(getWorkoutEndTimestamp(item))}
               </Text>
             </View>
-            <View style={localStyles.endTimeEditPill}>
-              <Text style={localStyles.endTimeEditText}>Edit</Text>
-            </View>
-          </TouchableOpacity>
+          </View>
         </View>
 
         <View style={localStyles.metricRow}>
@@ -1328,7 +1320,7 @@ export default function HistoryScreen({ navigation }: any) {
 
         {hasFooterBadges && (
           <View style={localStyles.cardFooter}>
-            {(workoutPRExerciseCount > 0 || item.prType) && (
+            {(workoutPRExerciseCount > 0 || legacyPR) && (
               <View style={localStyles.footerBadge}>
                 <Ionicons
                   name="barbell-outline"
@@ -1495,6 +1487,9 @@ export default function HistoryScreen({ navigation }: any) {
 
       <SectionList
         ref={listRef}
+        initialNumToRender={6}
+        maxToRenderPerBatch={4}
+        windowSize={7}
         sections={sections}
         keyExtractor={(item) => String(item.id)}
         ListHeaderComponent={renderHeader()}
@@ -1533,11 +1528,12 @@ export default function HistoryScreen({ navigation }: any) {
       />
 
       <Modal
-        visible={!!actionWorkout}
+        visible={!!actionWorkout || !!editingEndWorkout}
         transparent
         animationType="fade"
-        onRequestClose={closeWorkoutActions}
+        onRequestClose={editingEndWorkout ? closeEditEndTime : closeWorkoutActions}
       >
+        {!editingEndWorkout ? (
         <TouchableOpacity
           style={localStyles.modalOverlay}
           activeOpacity={1}
@@ -1558,15 +1554,19 @@ export default function HistoryScreen({ navigation }: any) {
             <TouchableOpacity
               style={localStyles.actionMenuRow}
               activeOpacity={0.86}
-              onPress={editActionWorkout}
+              onPress={() => {
+                if (!actionWorkout) return;
+                openEditEndTime(actionWorkout);
+                closeWorkoutActions();
+              }}
             >
               <View style={localStyles.actionMenuIconCircle}>
-                <Ionicons name="create-outline" size={20} color={Colors.accent} />
+                <Ionicons name="time-outline" size={20} color={Colors.accent} />
               </View>
               <View style={localStyles.actionMenuTextBlock}>
-                <Text style={localStyles.actionMenuRowTitle}>Edit Session</Text>
+                <Text style={localStyles.actionMenuRowTitle}>Edit End Time</Text>
                 <Text style={localStyles.actionMenuRowSubtitle}>
-                  Change sets, notes, duration, or end time.
+                  Correct when this workout ended.
                 </Text>
               </View>
               <Ionicons name="chevron-forward" size={20} color={Colors.textMuted} />
@@ -1610,9 +1610,7 @@ export default function HistoryScreen({ navigation }: any) {
             </TouchableOpacity>
           </TouchableOpacity>
         </TouchableOpacity>
-      </Modal>
-
-      <Modal visible={!!editingEndWorkout} transparent animationType="fade">
+        ) : (
         <TouchableOpacity
           style={localStyles.modalOverlay}
           activeOpacity={1}
@@ -1638,26 +1636,16 @@ export default function HistoryScreen({ navigation }: any) {
             )}
 
             <Text style={localStyles.inputLabel}>End date</Text>
-            <TextInput
-              value={endDateInput}
-              onChangeText={setEndDateInput}
-              placeholder="YYYY-MM-DD"
-              placeholderTextColor={Colors.textMuted}
-              style={localStyles.editInput}
-              autoCapitalize="none"
-              keyboardType="numbers-and-punctuation"
-            />
+            <NativeDateTimeField label="Workout end date" active={!!editingEndWorkout} disabled={isSavingEndTime}
+              value={new Date(parseLocalDateTimeInput(endDateInput, endTimeInput) || Date.now())}
+              onChange={date => { if (date) setEndDateInput(formatInputDate(date.getTime())); }}
+              minimumDate={editingEndWorkout && getWorkoutTimestamp(editingEndWorkout) ? localDayDate(getWorkoutTimestamp(editingEndWorkout)) : undefined}
+              maximumDate={localDayDate()} />
 
             <Text style={[localStyles.inputLabel, { marginTop: 14 }]}>End time</Text>
-            <TextInput
-              value={endTimeInput}
-              onChangeText={setEndTimeInput}
-              placeholder="HH:mm"
-              placeholderTextColor={Colors.textMuted}
-              style={localStyles.editInput}
-              autoCapitalize="none"
-              keyboardType="numbers-and-punctuation"
-            />
+            <NativeDateTimeField label="Workout end time" mode="time" active={!!editingEndWorkout} disabled={isSavingEndTime}
+              value={new Date(parseLocalDateTimeInput(endDateInput, endTimeInput) || Date.now())}
+              onChange={date => { if (date) setEndTimeInput(formatInputTime(date.getTime())); }} />
 
             <TouchableOpacity
               style={[
@@ -1682,6 +1670,7 @@ export default function HistoryScreen({ navigation }: any) {
             </TouchableOpacity>
           </TouchableOpacity>
         </TouchableOpacity>
+        )}
       </Modal>
 
       <UndoToast
@@ -2072,20 +2061,6 @@ const localStyles = StyleSheet.create({
     color: Colors.text,
     fontSize: 13,
     fontWeight: "800",
-  },
-  endTimeEditPill: {
-    backgroundColor: Colors.surface,
-    borderRadius: 999,
-    paddingHorizontal: 12,
-    paddingVertical: 7,
-    marginLeft: 10,
-    borderWidth: 1,
-    borderColor: Colors.borderStrong,
-  },
-  endTimeEditText: {
-    color: Colors.text,
-    fontSize: 12,
-    fontWeight: "900",
   },
 
   exercisePreviewBlock: {

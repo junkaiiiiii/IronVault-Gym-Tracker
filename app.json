@@ -3,7 +3,7 @@
     "name": "IronVault",
     "slug": "ironvault",
     "scheme": "com.on333.ironvault",
-    "version": "1.0.3",
+    "version": "1.0.6",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "dark",
@@ -16,7 +16,7 @@
     "ios": {
       "supportsTablet": false,
       "bundleIdentifier": "com.on333.ironvault",
-      "buildNumber": "48",
+      "buildNumber": "58",
       "usesAppleSignIn": true,
       "infoPlist": {
         "CFBundleURLTypes": [

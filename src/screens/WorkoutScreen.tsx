@@ -1,9 +1,11 @@
 import React, { useState, useEffect, useRef, useMemo } from "react";
+import { readAdvancedFeaturesEnabled } from "../utils/advancedFeatures";
 import {
   View,
   Text,
   TouchableOpacity,
   ScrollView,
+  FlatList,
   TextInput,
   Keyboard,
   KeyboardAvoidingView,
@@ -54,6 +56,7 @@ import {
 } from "../utils/helpers";
 import {
   detectWorkoutPRs,
+  calculateEstimated1RM,
   formatPRValue,
   formatPRSummaryLabel,
   getGroupedWorkoutPRs,
@@ -72,6 +75,8 @@ import {
 import {
   safeJsonParse,
   pushWorkoutToCloud,
+  getLocalWorkoutHistory,
+  changeWorkoutHistory,
   fetchConfigFromCloud,
   syncGymsToCloud,
   saveTemplatesLocallyAndToCloud,
@@ -81,6 +86,10 @@ import {
 } from "../utils/firebaseSync";
 import CustomAttachmentModal from "../components/CustomAttachmentModal";
 import CustomAlert from "../components/CustomAlert";
+import HistorySessionEditor from "../components/HistorySessionEditor";
+import { commitWorkout } from "../utils/localWrites";
+import { correctHistorySet } from "../utils/historySetCorrection";
+import { annotateHistoryPersonalBests } from "../utils/historyPersonalBests";
 import BlockingOverlay from "../components/BlockingOverlay";
 import DraggableFlatList from "react-native-draggable-flatlist";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
@@ -108,6 +117,11 @@ import {
   sanitizeRpeInput,
   workoutUsesRpeTracking,
 } from "../utils/rpe";
+import {
+  SplitSessionPlanContext,
+  applyNextSplitSessionPlan,
+  consumeNextSplitSessionPlan,
+} from "../utils/nextSplitSessionPlans";
 import {
   buildBestHistoricalSetPositionHints,
   createHistoricalWeightPrefillState,
@@ -232,6 +246,7 @@ export default function WorkoutScreen({ navigation, route }: any) {
   const [isKg, setIsKg] = useState(false);
   const [workoutName, setWorkoutName] = useState("New Session");
   const [startTimeMs, setStartTimeMs] = useState<number | null>(null);
+  const workoutIdRef = useRef(String(Date.now()));
   const [workoutDurationStr, setWorkoutDurationStr] = useState("0m 0s");
   const [totalPausedMs, setTotalPausedMs] = useState(0);
   const [pauseStartedAt, setPauseStartedAt] = useState<number | null>(null);
@@ -262,6 +277,14 @@ export default function WorkoutScreen({ navigation, route }: any) {
   const [footerHeight, setFooterHeight] = useState(0);
 
   const isEditing = !!route.params?.editData;
+  const [activeTrainingBlockContext, setActiveTrainingBlockContext] = useState<any>(
+    route.params?.trainingBlockContext || null,
+  );
+  const [activeSplitSessionPlanContext, setActiveSplitSessionPlanContext] =
+    useState<SplitSessionPlanContext | null>(
+      route.params?.splitSessionPlanContext || null,
+    );
+  const isTrainingBlockWorkout = !!activeTrainingBlockContext;
   const [isEditable, setIsEditable] = useState(!isEditing);
 
   const [isExerciseMenuVisible, setIsExerciseMenuVisible] = useState(false);
@@ -280,6 +303,15 @@ export default function WorkoutScreen({ navigation, route }: any) {
     any | null
   >(null);
   const [exerciseHistoryData, setExerciseHistoryData] = useState<any[]>([]);
+  const [editingHistorySession, setEditingHistorySession] = useState<string | null>(null);
+  const [historyPersonalBestsOnly, setHistoryPersonalBestsOnly] = useState(false);
+  const annotatedExerciseHistory = useMemo(() => annotateHistoryPersonalBests(exerciseHistoryData), [exerciseHistoryData]);
+  const visibleExerciseHistory = useMemo(() => historyPersonalBestsOnly
+    ? annotatedExerciseHistory.filter((session) => session.sets.some((set: any) => set.recordLabels.length))
+    : annotatedExerciseHistory, [annotatedExerciseHistory, historyPersonalBestsOnly]);
+  const historyOpenRef = useRef(false);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyLoadError, setHistoryLoadError] = useState(false);
   const [historyGymFilter, setHistoryGymFilter] = useState<string | null>(null);
   const [historyBrandFilter, setHistoryBrandFilter] = useState<string | null>(
     null,
@@ -1143,7 +1175,7 @@ export default function WorkoutScreen({ navigation, route }: any) {
     navAction: any,
     forcedFinishedAt?: number,
   ) => {
-    if (isEditing || !activeTemplate?.id) return false;
+    if (isEditing || isTrainingBlockWorkout || !activeTemplate?.id) return false;
 
     const detectedChanges = buildTemplateChangeItems(exercises);
 
@@ -1688,6 +1720,7 @@ export default function WorkoutScreen({ navigation, route }: any) {
       `@active_session_${uid}`,
       JSON.stringify({
         exercises: snapshotExercises,
+        workoutId: workoutIdRef.current,
         workoutName: overrides.workoutName ?? workoutName,
         gymId: overrides.gymId ?? selectedGymId,
         templateData: overrides.templateData ?? activeTemplate,
@@ -1703,6 +1736,10 @@ export default function WorkoutScreen({ navigation, route }: any) {
         pendingGymReplacementUpdates:
           overrides.pendingGymReplacementUpdates ??
           pendingGymReplacementUpdates,
+        trainingBlockContext:
+          overrides.trainingBlockContext ?? activeTrainingBlockContext,
+        splitSessionPlanContext:
+          overrides.splitSessionPlanContext ?? activeSplitSessionPlanContext,
         isKg,
         historicalWeightPrefillState:
           historicalWeightPrefillStateRef.current,
@@ -1903,9 +1940,8 @@ export default function WorkoutScreen({ navigation, route }: any) {
       return gymDefaultBrand ? { ...ex, equipmentTag: gymDefaultBrand } : ex;
     }
 
-    const historyRaw = await AsyncStorage.getItem(`@workout_history_${uid}`);
-    if (historyRaw) {
-      const historyList = safeJsonParse<any[]>(historyRaw, [])
+    {
+      const historyList = (isLoaded ? workoutHistory : await getLocalWorkoutHistory(uid))
         .filter((w: any) => w.gymId === gymId)
         .sort((a: any, b: any) => parseInt(b.id) - parseInt(a.id));
 
@@ -2058,7 +2094,12 @@ export default function WorkoutScreen({ navigation, route }: any) {
         ? historicalWeightPrefillStateRef.current
         : createHistoricalWeightPrefillState(preparedExercises);
       const preparedHints = preparedExercises.map((exercise) =>
-        buildBestHistoricalSetPositionHints(exercise, workoutHistory, isKg),
+        buildBestHistoricalSetPositionHints(
+          exercise,
+          workoutHistory,
+          isKg,
+          nextGymId,
+        ),
       );
       const reconciled = reconcileHistoricalWeightPrefills(
         preparedExercises,
@@ -2341,32 +2382,36 @@ export default function WorkoutScreen({ navigation, route }: any) {
   useEffect(() => {
     (async () => {
       if (!uid) return;
-      const pref = await AsyncStorage.getItem(`@user_metric_${uid}`);
-      const usingKg = pref === "KG";
+      const startupKeys = ["user_metric", "rest_timer_enabled", "rest_time", "auto_check_enabled", "rpe_tracking_enabled", "plate_calc_enabled", "plates_kg", "plates_lbs", "plate_inventory", "user_gyms", "global_variants"];
+      const startup = new Map(await AsyncStorage.multiGet(startupKeys.map((key) => `@${key}_${uid}`)));
+      const pref = startup.get(`@user_metric_${uid}`);
+      const routeBlockUnit = route.params?.trainingBlockContext?.unit;
+      const usingKg = routeBlockUnit
+        ? routeBlockUnit === "KG"
+        : pref === "KG";
       setIsKg(usingKg);
       setCalcBar(usingKg ? "20" : "45");
 
-      const te = await AsyncStorage.getItem(`@rest_timer_enabled_${uid}`);
+      const te = startup.get(`@rest_timer_enabled_${uid}`);
       const loadedRestEnabled = te !== "false";
       sessionRestEnabledRef.current = loadedRestEnabled;
       setSessionRestEnabled(loadedRestEnabled);
-      const storedRest = await AsyncStorage.getItem(`@rest_time_${uid}`);
+      const storedRest = startup.get(`@rest_time_${uid}`);
       const loadedRestDuration = storedRest || "90";
       sessionRestDurationRef.current = loadedRestDuration;
       setSessionRestDuration(loadedRestDuration);
 
-      const ac = await AsyncStorage.getItem(`@auto_check_enabled_${uid}`);
+      const ac = startup.get(`@auto_check_enabled_${uid}`);
       setIsAutoCheckEnabled(ac === "true");
-      const rpePreference = await AsyncStorage.getItem(
-        `@rpe_tracking_enabled_${uid}`,
-      );
-      const loadedRpeTrackingEnabled = rpePreference === "true";
+      const rpePreference = startup.get(`@rpe_tracking_enabled_${uid}`);
+      const advancedEnabled = await readAdvancedFeaturesEnabled(uid);
+      const loadedRpeTrackingEnabled = advancedEnabled && rpePreference === "true";
       setRpeTrackingEnabled(loadedRpeTrackingEnabled);
-      const pc = await AsyncStorage.getItem(`@plate_calc_enabled_${uid}`);
+      const pc = startup.get(`@plate_calc_enabled_${uid}`);
       setIsPlateCalcEnabled(pc !== "false");
 
-      const pkg = await AsyncStorage.getItem(`@plates_kg_${uid}`);
-      const plbs = await AsyncStorage.getItem(`@plates_lbs_${uid}`);
+      const pkg = startup.get(`@plates_kg_${uid}`);
+      const plbs = startup.get(`@plates_lbs_${uid}`);
       setAvailablePlates(
         usingKg
           ? pkg
@@ -2377,20 +2422,13 @@ export default function WorkoutScreen({ navigation, route }: any) {
             : DEFAULT_PLATES_LBS,
       );
 
-      const storedInv = await AsyncStorage.getItem(`@plate_inventory_${uid}`);
+      const storedInv = startup.get(`@plate_inventory_${uid}`);
       if (storedInv) setPlateInventory(safeJsonParse(storedInv, {}));
 
-      const savedGyms = await AsyncStorage.getItem(`@user_gyms_${uid}`);
+      const savedGyms = startup.get(`@user_gyms_${uid}`);
       let loadedGyms = savedGyms ? safeJsonParse<any[]>(savedGyms, []) : [];
 
-      const savedHistory = await AsyncStorage.getItem(
-        `@workout_history_${uid}`,
-      );
-      const parsedHistory = savedHistory
-        ? safeJsonParse<any[]>(savedHistory, []).filter(
-            (workout: any) => workout && workout.id,
-          )
-        : [];
+      const parsedHistory = (await getLocalWorkoutHistory(uid)).filter((workout: any) => workout && workout.id);
       setWorkoutHistory(parsedHistory);
       if (loadedGyms.length === 0) {
         const cloudGyms = await fetchConfigFromCloud("gyms");
@@ -2398,9 +2436,7 @@ export default function WorkoutScreen({ navigation, route }: any) {
       }
       setGyms(loadedGyms);
 
-      const savedGlobalVars = await AsyncStorage.getItem(
-        `@global_variants_${uid}`,
-      );
+      const savedGlobalVars = startup.get(`@global_variants_${uid}`);
       if (savedGlobalVars) {
         setGlobalVariants(safeJsonParse(savedGlobalVars, []));
       } else {
@@ -2430,6 +2466,11 @@ export default function WorkoutScreen({ navigation, route }: any) {
         setSelectedGymId(route.params.editData.gymId || null);
       } else if (activeSession) {
         const parsed = safeJsonParse<any>(activeSession, {});
+        if (parsed.workoutId) workoutIdRef.current = String(parsed.workoutId);
+        setActiveTrainingBlockContext(parsed.trainingBlockContext || null);
+        setActiveSplitSessionPlanContext(
+          parsed.splitSessionPlanContext || null,
+        );
         const activeSessionUsesKg =
           typeof parsed.isKg === "boolean" ? parsed.isKg : usingKg;
         setIsKg(activeSessionUsesKg);
@@ -2444,7 +2485,7 @@ export default function WorkoutScreen({ navigation, route }: any) {
               : DEFAULT_PLATES_LBS,
         );
         setRpeTrackingEnabled(
-          workoutUsesRpeTracking({
+          advancedEnabled && workoutUsesRpeTracking({
             rpeTrackingEnabled: parsed.rpeTrackingEnabled,
             fullWorkoutData: parsed.exercises,
           }),
@@ -2461,7 +2502,9 @@ export default function WorkoutScreen({ navigation, route }: any) {
         setWorkoutName(
           limitText(parsed.workoutName || "New Session", LIMITS.nameChars),
         );
-        if (parsed.templateData) setActiveTemplate(parsed.templateData);
+        if (parsed.templateData) {
+          setActiveTemplate(applyNextSplitSessionPlan(parsed.templateData, null));
+        }
         if (Array.isArray(parsed.pendingGymReplacementUpdates)) {
           setPendingGymReplacementUpdates(parsed.pendingGymReplacementUpdates);
         }
@@ -2554,6 +2597,10 @@ export default function WorkoutScreen({ navigation, route }: any) {
           }, 500);
         }
       } else {
+        setActiveTrainingBlockContext(route.params?.trainingBlockContext || null);
+        setActiveSplitSessionPlanContext(
+          route.params?.splitSessionPlanContext || null,
+        );
         historicalWeightPrefillStateRef.current = {};
         skipNextWeightPrefillReconcileRef.current = false;
         setIsHistoricalWeightPrefillActive(false);
@@ -2570,11 +2617,27 @@ export default function WorkoutScreen({ navigation, route }: any) {
         setIsPreFlightVisible(true);
 
         if (route.params?.templateData) {
-          setActiveTemplate(route.params.templateData);
-          setWorkoutName(
-            limitText(route.params.templateData.name || "New Session", LIMITS.nameChars),
+          const sessionTemplateData =
+            advancedEnabled && (route.params?.trainingBlockContext ||
+            route.params?.splitSessionPlanContext)
+              ? route.params.templateData
+              : applyNextSplitSessionPlan(route.params.templateData, null);
+          const hasPlannedTargetRpe = (
+            sessionTemplateData.exercises || []
+          ).some((exercise: any) =>
+            (exercise?.sets || []).some(
+              (set: any) =>
+                !set?.isWarmup && parseRpeValue(set?.targetRpe) !== null,
+            ),
           );
-          const mapped = (route.params.templateData.exercises || []).map(
+          if (hasPlannedTargetRpe) setRpeTrackingEnabled(true);
+          setActiveTemplate(
+            applyNextSplitSessionPlan(route.params.templateData, null),
+          );
+          setWorkoutName(
+            limitText(sessionTemplateData.name || "New Session", LIMITS.nameChars),
+          );
+          const mapped = (sessionTemplateData.exercises || []).map(
             (exObj: any, exIdx: number) => {
               const sourceExercise =
                 typeof exObj === "string" ? { name: exObj } : exObj || {};
@@ -2592,11 +2655,12 @@ export default function WorkoutScreen({ navigation, route }: any) {
               if (Array.isArray(sourceExercise.sets)) {
                 generatedSets = sourceExercise.sets.map((s: any, setIdx: number) => ({
                   id: genId(`set-${exIdx}-${setIdx}-`),
-                  weight: "",
-                  reps: "",
-                  repsL: "",
-                  repsR: "",
+                  weight: !s.isWarmup ? String(s.plannedWeight || "") : "",
+                  reps: !s.isWarmup ? String(s.plannedReps || "") : "",
+                  repsL: !s.isWarmup ? String(s.plannedReps || "") : "",
+                  repsR: !s.isWarmup ? String(s.plannedReps || "") : "",
                   rpe: "",
+                  targetRpe: !s.isWarmup ? String(s.targetRpe || "") : "",
                   completed: false,
                   isWarmup: !!s.isWarmup,
                   createdAt: Date.now() + setIdx,
@@ -2741,6 +2805,8 @@ export default function WorkoutScreen({ navigation, route }: any) {
     workoutName,
     selectedGymId,
     activeTemplate,
+    activeTrainingBlockContext,
+    activeSplitSessionPlanContext,
     pendingGymReplacementUpdates,
     sessionRestEnabled,
     sessionRestDuration,
@@ -2986,15 +3052,7 @@ export default function WorkoutScreen({ navigation, route }: any) {
     if (!uid || !exerciseContext?.name) return;
 
     const latestGyms = await getLatestGymsForHistory();
-    const raw = await AsyncStorage.getItem(`@workout_history_${uid}`);
-    if (!raw) {
-      setExerciseHistoryData([]);
-      setHistoryBrandOptions([]);
-      setHistoryGymOptions([]);
-      return;
-    }
-
-    const parsed = safeJsonParse<any[]>(raw, [])
+    const parsed = (await getLocalWorkoutHistory(uid))
       .filter((w: any) => w && w.id)
       .sort((a: any, b: any) => parseInt(b.id) - parseInt(a.id));
 
@@ -3005,14 +3063,17 @@ export default function WorkoutScreen({ navigation, route }: any) {
     for (const w of parsed) {
       if (!w?.fullWorkoutData) continue;
 
-      const found = w.fullWorkoutData.find((e: any) =>
+      const exerciseIndex = w.fullWorkoutData.findIndex((e: any) =>
         isSameHistoryExercise(e, exerciseContext),
       );
+      const found = w.fullWorkoutData[exerciseIndex];
       if (!found?.sets) continue;
 
-      const completedSets = found.sets.filter((s: any) =>
-        isValidCompletedSet(found, s),
-      );
+      let workingPosition = 0;
+      const completedSets = found.sets.map((s: any, setIndex: number) => ({
+        ...s, source: { workoutId: w.id, exerciseIndex, setIndex, original: JSON.stringify(s) },
+        setLabel: s.isWarmup ? "Warm-up" : `Set ${++workingPosition}`,
+      })).filter((s: any) => isValidCompletedSet(found, s));
       if (completedSets.length === 0) continue;
 
       const brandApplies = isMachineBrandApplicable(found);
@@ -3030,6 +3091,7 @@ export default function WorkoutScreen({ navigation, route }: any) {
 
       allMatches.push({
         id: w.id,
+        isKg: w.isKg !== false,
         date: w.date,
         workoutName: w.workoutName,
         gymId,
@@ -3039,6 +3101,7 @@ export default function WorkoutScreen({ navigation, route }: any) {
         exerciseVariant: found.exerciseVariant || "Normal",
         is_unilateral: found.is_unilateral,
         sets: completedSets,
+        showRpe: w.rpeTrackingEnabled === true || completedSets.some((set: any) => parseRpeValue(set.rpe) !== null),
       });
     }
 
@@ -3067,18 +3130,28 @@ export default function WorkoutScreen({ navigation, route }: any) {
       return true;
     });
 
-    setExerciseHistoryData(filtered.slice(0, 5));
+    setExerciseHistoryData(filtered);
   };
 
   const showExerciseHistory = async (exerciseContext: any) => {
-    if (!uid || !exerciseContext) return;
+    if (!uid || !exerciseContext || historyOpenRef.current) return;
+    historyOpenRef.current = true;
+    setHistoryLoading(true);
+    setHistoryLoadError(false);
+    setExerciseHistoryData([]);
+    setIsHistoryModalVisible(true);
+    try {
     const context = { ...exerciseContext };
+    setEditingHistorySession(null);
+    setHistoryPersonalBestsOnly(false);
     setHistoryExerciseContext(context);
     setHistoryExerciseName(formatExerciseDisplayName(context));
     setHistoryGymFilter(null);
     setHistoryBrandFilter(null);
     await loadExerciseHistory(context, null, null);
-    setIsHistoryModalVisible(true);
+    } catch (error) {
+      setHistoryLoadError(true);
+    } finally { historyOpenRef.current = false; setHistoryLoading(false); }
   };
 
   const handleSetBlur = async (exIdx: number, setId: string) => {
@@ -3276,15 +3349,8 @@ export default function WorkoutScreen({ navigation, route }: any) {
         );
       }
 
-      if (!isEditing) {
-        setStartTimeMs(null);
-        setTotalPausedMs(0);
-        setPauseStartedAt(null);
-        setWorkoutDurationStr(finalDuration);
-      }
-
       const detectedPRs = !isEditing
-        ? detectWorkoutPRs(finalExercisesToSave, list, { isKg })
+        ? detectWorkoutPRs(finalExercisesToSave, list.filter((item) => item.id !== workoutIdRef.current), { isKg, gymId: selectedGymId })
         : [];
 
       const detectedPRDisplayCount = getWorkoutPRDisplayCount(detectedPRs);
@@ -3298,7 +3364,8 @@ export default function WorkoutScreen({ navigation, route }: any) {
       const gymObj = gyms.find((g) => g.id === selectedGymId);
 
       const session = {
-        id: route.params?.editData?.id || finishedAt.toString(),
+        id: route.params?.editData?.id || workoutIdRef.current,
+        updatedAt: Math.max(Date.now(), Number(route.params?.editData?.updatedAt || 0) + 1),
         startedAt: workoutStartedAt,
         finishedAt: isEditing
           ? route.params?.editData?.finishedAt || finishedAt
@@ -3308,6 +3375,26 @@ export default function WorkoutScreen({ navigation, route }: any) {
         workoutName,
         templateId:
           activeTemplate?.id || route.params?.editData?.templateId || null,
+        trainingBlockId:
+          activeTrainingBlockContext?.blockId ||
+          route.params?.editData?.trainingBlockId ||
+          null,
+        trainingBlockCycle:
+          activeTrainingBlockContext?.cycleNumber ??
+          route.params?.editData?.trainingBlockCycle ??
+          null,
+        trainingBlockWeek:
+          activeTrainingBlockContext?.weekNumber ??
+          route.params?.editData?.trainingBlockWeek ??
+          null,
+        trainingBlockDay:
+          activeTrainingBlockContext?.dayNumber ??
+          route.params?.editData?.trainingBlockDay ??
+          null,
+        trainingBlockDeload:
+          activeTrainingBlockContext?.isDeload ??
+          route.params?.editData?.trainingBlockDeload ??
+          null,
         volume: vol,
         isKg,
         gymId: selectedGymId,
@@ -3323,29 +3410,40 @@ export default function WorkoutScreen({ navigation, route }: any) {
         prs: detectedPRs,
       };
 
-      await AsyncStorage.setItem(
-        `@workout_history_${uid}`,
-        JSON.stringify(
-          route.params?.editData
-            ? list.map((w: any) => (w?.id === session.id ? session : w))
-            : [...list, session],
-        ),
-      );
-
-      pushWorkoutToCloud(session).catch((error) => {
+      const saved = await changeWorkoutHistory(uid, (current) => commitWorkout(current, session, !!isEditing));
+      pushWorkoutToCloud(saved.find((entry) => entry.id === session.id), uid).catch((error) => {
         console.log("Workout cloud backup delayed: saved locally.", error);
       });
 
       if (!isEditing) {
-        await AsyncStorage.removeItem(`@active_session_${uid}`);
-        await AsyncStorage.removeItem(`@active_workout_start_${uid}`);
-        await AsyncStorage.setItem(`@last_search_filter_${uid}`, "All");
-        if (activeTemplate?.id) {
+        setStartTimeMs(null);
+        setTotalPausedMs(0);
+        setPauseStartedAt(null);
+        setWorkoutDurationStr(finalDuration);
+        try {
+          await AsyncStorage.removeItem(`@active_session_${uid}`);
+          await AsyncStorage.removeItem(`@active_workout_start_${uid}`);
+          await AsyncStorage.setItem(`@last_search_filter_${uid}`, "All");
+        } catch {
+          Alert.alert("Workout Saved", "History was saved. If this session still appears active, discard the leftover session.");
+        }
+        if (nextSessionNotesEnabled && activeTemplate?.id && !isTrainingBlockWorkout) {
           try {
             await deleteTemplateNextSessionNotes(uid, activeTemplate.id);
             setNextSessionNotes({});
           } catch (error) {
             console.log("Could not clear next session notes", error);
+          }
+        }
+        if (activeSplitSessionPlanContext && !isTrainingBlockWorkout) {
+          try {
+            const consumed = await consumeNextSplitSessionPlan(
+              uid,
+              activeSplitSessionPlanContext,
+            );
+            if (consumed) setActiveSplitSessionPlanContext(null);
+          } catch (error) {
+            console.log("Could not clear next split session plan", error);
           }
         }
 
@@ -3692,15 +3790,21 @@ export default function WorkoutScreen({ navigation, route }: any) {
 
   const previousSetHints = useMemo(() => {
     return exercises.map((exercise) =>
-      buildBestHistoricalSetPositionHints(exercise, workoutHistory, isKg),
+      buildBestHistoricalSetPositionHints(
+        exercise,
+        workoutHistory,
+        isKg,
+        selectedGymId,
+        true,
+      ),
     );
-  }, [setHintExerciseIdentityKey, workoutHistory, isKg]);
+  }, [setHintExerciseIdentityKey, workoutHistory, isKg, selectedGymId]);
 
   const getPreviousSetPlaceholder = (
     exerciseIndex: number,
     set: any,
     setTypeIndex: number,
-    field: "reps" | "repsL" | "repsR",
+    field: "weight" | "reps" | "repsL" | "repsR",
   ) => {
     const hint = previousSetHints[exerciseIndex];
     const bucket = set?.isWarmup ? hint?.warmup : hint?.working;
@@ -5619,7 +5723,7 @@ export default function WorkoutScreen({ navigation, route }: any) {
               const weight = parseFloat(set.weight || "0") || 0;
               const reps = getSetRepsForStrengthScore(ex, set);
               if (weight <= 0 || reps <= 0 || reps > 36) return 0;
-              return weight * (1 + reps / 30);
+              return calculateEstimated1RM(weight, reps);
             };
 
             const allCompletedSets = data.exercises.flatMap((ex: any) =>
@@ -7256,8 +7360,8 @@ export default function WorkoutScreen({ navigation, route }: any) {
         </KeyboardAvoidingView>
       </Modal>
 
-      <Modal visible={isHistoryModalVisible} transparent animationType="fade">
-        <View style={styles.modalOverlay}>
+      <Modal visible={isHistoryModalVisible} transparent animationType="fade" onRequestClose={() => setIsHistoryModalVisible(false)}>
+        <KeyboardAvoidingView behavior={Platform.OS === "ios" ? "padding" : "height"} style={styles.modalOverlay}>
           <TouchableOpacity
             style={styles.modalBackdrop}
             activeOpacity={1}
@@ -7276,10 +7380,17 @@ export default function WorkoutScreen({ navigation, route }: any) {
               {historyExerciseName} History
             </Text>
             <Text style={styles.actionMenuSubtitle}>
-              Recent performances from your logged sessions
+              Performances from your logged sessions
             </Text>
 
-            <View style={{ width: "100%", marginBottom: 14 }}>
+            <View style={{ width: "100%", marginBottom: 14 }} pointerEvents={editingHistorySession ? "none" : "auto"}>
+              <View style={{ flexDirection: "row", backgroundColor: "#111", borderRadius: 8, padding: 4, marginBottom: 12 }}>
+                {[false, true].map((bestOnly) => <TouchableOpacity key={String(bestOnly)} accessibilityRole="tab" accessibilityState={{ selected: historyPersonalBestsOnly === bestOnly }}
+                  style={{ flex: 1, paddingVertical: 10, borderRadius: 6, backgroundColor: historyPersonalBestsOnly === bestOnly ? "#32D74B" : "transparent" }}
+                  onPress={() => setHistoryPersonalBestsOnly(bestOnly)}>
+                  <Text style={{ color: historyPersonalBestsOnly === bestOnly ? "#000" : "#8E8E93", textAlign: "center", fontWeight: "800" }}>{bestOnly ? "Personal Bests" : "All Sessions"}</Text>
+                </TouchableOpacity>)}
+              </View>
               {historyGymOptions.length > 0 && (
                 <View style={{ marginBottom: 12 }}>
                   <Text
@@ -7411,13 +7522,20 @@ export default function WorkoutScreen({ navigation, route }: any) {
                 )}
             </View>
 
-            {exerciseHistoryData.length > 0 ? (
-              <ScrollView
+            {historyLoading ? <ActivityIndicator style={{ flex: 1 }} size="large" color="#32D74B" /> : historyLoadError ? (
+              <Text style={{ color: "#8E8E93", textAlign: "center", padding: 16 }}>Could not load history. Close and try again.</Text>
+            ) : visibleExerciseHistory.length > 0 ? (
+              <FlatList
                 style={{ width: "100%", flex: 1 }}
+                keyboardShouldPersistTaps="handled"
                 contentContainerStyle={{ paddingBottom: 4 }}
                 showsVerticalScrollIndicator={false}
-              >
-                {exerciseHistoryData.map((session, idx) => (
+                data={editingHistorySession ? visibleExerciseHistory.filter((session) => session.id === editingHistorySession) : visibleExerciseHistory}
+                extraData={editingHistorySession}
+                keyExtractor={(session) => String(session.id)}
+                initialNumToRender={4}
+                windowSize={5}
+                renderItem={({ item: session, index: idx }) => (
                   <View
                     key={idx}
                     style={{
@@ -7428,15 +7546,21 @@ export default function WorkoutScreen({ navigation, route }: any) {
                       borderRadius: 16,
                     }}
                   >
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                     <Text
                       style={{
                         color: "#FFF",
+                        flex: 1,
                         fontWeight: "800",
                         marginBottom: 6,
                       }}
                     >
                       {session.date} - {session.workoutName}
                     </Text>
+                    {!isEditing && !editingHistorySession && <TouchableOpacity accessibilityLabel={`Edit exercise sets from ${session.date}`} onPress={() => setEditingHistorySession(session.id)} style={{ padding: 10 }}>
+                      <Ionicons name="create-outline" size={20} color="#8E8E93" />
+                    </TouchableOpacity>}
+                    </View>
                     {(session.gymName || session.equipmentTag) && (
                       <Text
                         style={{
@@ -7451,36 +7575,66 @@ export default function WorkoutScreen({ navigation, route }: any) {
                           .join(" • ")}
                       </Text>
                     )}
-                    {session.sets.map((s: any, sIdx: number) => (
+                    {editingHistorySession !== session.id && session.sets.map((s: any, sIdx: number) => (
+                      <View key={sIdx}>
                       <View
                         key={sIdx}
                         style={{
                           flexDirection: "row",
                           justifyContent: "space-between",
                           marginBottom: 6,
+                          backgroundColor: historyPersonalBestsOnly && s.recordLabels.length ? "rgba(50,215,75,0.1)" : "transparent",
+                          paddingVertical: 6,
                         }}
                       >
                         <Text style={{ color: "#8E8E93", fontWeight: "600" }}>
-                          {s.isWarmup ? "Warm-up" : `Set ${sIdx + 1}`}
+                          {s.setLabel}
                         </Text>
                         {session.is_unilateral ? (
-                          <Text style={{ color: "#32D74B", fontWeight: "800" }}>
-                            {s.weight} {isKg ? "kg" : "lbs"} × {s.repsL}L /{" "}
+                          <Text style={{ color: "#32D74B", fontWeight: "800", flexShrink: 1, textAlign: "right", paddingHorizontal: 8 }}>
+                            {s.weight} {session.isKg ? "kg" : "lbs"} × {s.repsL}L /{" "}
                             {s.repsR}R
                             {parseRpeValue(s.rpe) !== null
                               ? ` · RPE ${formatRpeValue(s.rpe)}`
                               : ""}
                           </Text>
                         ) : (
-                          <Text style={{ color: "#32D74B", fontWeight: "800" }}>
-                            {s.weight} {isKg ? "kg" : "lbs"} × {s.reps}
+                          <Text style={{ color: "#32D74B", fontWeight: "800", flexShrink: 1, textAlign: "right", paddingHorizontal: 8 }}>
+                            {s.weight} {session.isKg ? "kg" : "lbs"} × {s.reps}
                             {parseRpeValue(s.rpe) !== null
                               ? ` · RPE ${formatRpeValue(s.rpe)}`
                               : ""}
                           </Text>
                         )}
                       </View>
+                      {historyPersonalBestsOnly && s.recordLabels.length > 0 && <Text style={{ color: "#32D74B", fontSize: 11, fontWeight: "700", marginBottom: 10 }}>{s.recordLabels.join(" · ")}</Text>}
+                      </View>
                     ))}
+                    {editingHistorySession === session.id && (
+                        <HistorySessionEditor session={session}
+                          onCancel={() => setEditingHistorySession(null)} onSave={async (values) => {
+                            if (!uid || auth.currentUser?.uid !== uid) throw new Error("Please sign in again.");
+                            const history = await changeWorkoutHistory(uid, (latest) =>
+                              values.reduce((rows, value) => correctHistorySet(rows, value.source, value).history, latest));
+                            // A corrected hint must not silently change a weight already in use.
+                            exercises.forEach((exercise, exerciseIndex) => {
+                              let warmup = 0;
+                              let working = 0;
+                              (exercise.sets || []).forEach((set: any) => {
+                                const position = set.isWarmup ? warmup++ : working++;
+                                const hint = (set.isWarmup ? previousSetHints[exerciseIndex]?.warmup : previousSetHints[exerciseIndex]?.working)?.[position];
+                                if (hint?.source && hint.source.workoutId === session.id && values.some((value) => value.source.exerciseIndex === hint.source?.exerciseIndex && value.source.setIndex === hint.source?.setIndex) && String(set.weight ?? "").trim()) {
+                                  markSetWeightManual(set.id);
+                                }
+                              });
+                            });
+                            skipNextWeightPrefillReconcileRef.current = true;
+                            setWorkoutHistory(history);
+                            setEditingHistorySession(null);
+                            pushWorkoutToCloud(history.find((item) => item.id === session.id), uid).catch((error) => console.log("History correction saved locally; cloud backup delayed", error));
+                            await loadExerciseHistory(historyExerciseContext, historyGymFilter, historyBrandFilter);
+                          }} />
+                      )}
                     {session.remark && (
                       <View
                         style={{
@@ -7502,8 +7656,8 @@ export default function WorkoutScreen({ navigation, route }: any) {
                       </View>
                     )}
                   </View>
-                ))}
-              </ScrollView>
+                )}
+              />
             ) : (
               <Text
                 style={{
@@ -7512,8 +7666,7 @@ export default function WorkoutScreen({ navigation, route }: any) {
                   textAlign: "center",
                 }}
               >
-                No history yet. Complete this exercise in a workout to build its
-                performance history.
+                {historyPersonalBestsOnly ? "No personal bests for these filters yet." : "No history yet. Complete this exercise in a workout to build its performance history."}
               </Text>
             )}
             <TouchableOpacity
@@ -7523,7 +7676,7 @@ export default function WorkoutScreen({ navigation, route }: any) {
               <Text style={styles.actionMenuBtnTextCancel}>Close</Text>
             </TouchableOpacity>
           </View>
-        </View>
+        </KeyboardAvoidingView>
       </Modal>
 
       <View style={{ flex: 1 }}>
@@ -8220,6 +8373,7 @@ export default function WorkoutScreen({ navigation, route }: any) {
                               flex: 0.5,
                               alignItems: "center",
                               justifyContent: "center",
+                              minHeight: 32,
                             }}
                             disabled={!isEditable}
                             onPress={() => {
@@ -8313,7 +8467,12 @@ export default function WorkoutScreen({ navigation, route }: any) {
                             spellCheck={false}
                             autoComplete="off"
                             value={s.weight}
-                            placeholder="0"
+                            placeholder={getPreviousSetPlaceholder(
+                              exIdx,
+                              s,
+                              setTypeIndex,
+                              "weight",
+                            )}
                             placeholderTextColor="#48484A"
                             editable={isEditable}
                             selectTextOnFocus
@@ -8517,7 +8676,7 @@ export default function WorkoutScreen({ navigation, route }: any) {
                               spellCheck={false}
                               autoComplete="off"
                               value={s.rpe || ""}
-                              placeholder="—"
+                              placeholder={s.targetRpe || "—"}
                               placeholderTextColor="#48484A"
                               editable={isEditable}
                               maxLength={4}
